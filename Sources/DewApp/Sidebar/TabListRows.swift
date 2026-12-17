@@ -138,14 +138,15 @@ struct RowContent {
       area.appeared()
       return area
     case .newChat, .liveWall, .hubHeader:
-      // The Agents hub's rows are the private side's (`SidebarExtras.hubRow`); without it, an empty row.
+      // The Agents hub's rows: private side (`SidebarExtras.hubRow`) or local agents (`LocalAgentHubIntegration.hubRow`).
       return AppExtras.sidebar?.hubRow(kind, reusing: current, app: app)
+        ?? LocalAgentHubIntegration.hubRow(kind, reusing: current, app: app)
         ?? current.flatMap { type(of: $0) == NSView.self ? $0 : nil } ?? NSView()
     case .notBuilt(let what):
       Stub.notBuilt(what)
       return current.flatMap { $0 is TabRow || $0 is CardedTabRow || $0 is FolderRow || $0 is SectionLabel || $0 is CreatePageRow
         || $0 is DividerRow || $0 is CardedFolderRow || $0 is EmptyDropArea || $0 is FolderDropArea
-        || $0 is ActionsListRow || $0 is PinDropArea || AppExtras.sidebar?.isHubRow($0) == true ? nil : $0 } ?? NSView()
+        || $0 is ActionsListRow || $0 is PinDropArea || AppExtras.sidebar?.isHubRow($0) == true || LocalAgentHubIntegration.isHubRow($0) ? nil : $0 } ?? NSView()
     }
   }
 }

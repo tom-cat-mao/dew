@@ -2233,7 +2233,8 @@ final class TabRow: NSView {
     // ends (the pill's 5 pt and the title's 7 pt). Made the first time a thread's row
     // shows.
     let showsMark = shown.isThread && !shown.renaming && !dragged
-    if showsMark, threadMark == nil, let mark = AppExtras.sidebar?.threadMark(app: app) {
+    if showsMark, threadMark == nil {
+      let mark = AppExtras.sidebar?.threadMark(app: app) ?? LocalAgentHubIntegration.threadMark(app: app)
       addSubview(mark)
       threadMark = mark
     }

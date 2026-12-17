@@ -679,7 +679,7 @@ extension AppState {
   /// keyboard makes its pane the focused one, so its row is the lit one (`TabRowPill`), not the side page's still.
   func focusPane(ofCardResponder responder: NSResponder?) {
     guard let view = responder as? NSView, let workspace = currentWorkspace else { return }
-    if workspace.isAgents, let chat = AppExtras.shell?.agentChat(containing: view) {
+    if workspace.isAgents, let chat = AppExtras.shell?.agentChat(containing: view) ?? LocalAgentHubIntegration.agentChat(containing: view) {
       let threadID = chat.thread
       // A setup's live chat is drawn over the main pane's page (`hubSetupShown`).
       let pane: FocusedPane? = chat.live || DewPage.agentThreadID(displayedPrimaryTab?.url) == threadID ? .primary

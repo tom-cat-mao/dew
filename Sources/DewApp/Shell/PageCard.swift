@@ -1370,7 +1370,9 @@ final class PageCard: NSView {
   /// A thread's record coming or changing kind counts as well (`ShellExtras.agentPageRoute`).
   private func dewRoute(_ tab: BrowserTab) -> String? {
     switch tab.dewPage {
-    case .agentThread?, .agents?: return AppExtras.shell?.agentPageRoute(app: app, tab: tab)
+    case .agentThread?, .agents?:
+      return AppExtras.shell?.agentPageRoute(app: app, tab: tab)
+        ?? LocalAgentHubIntegration.agentPageRoute(app: app, tab: tab)
     default: return nil
     }
   }
@@ -1382,8 +1384,9 @@ final class PageCard: NSView {
     var made: (() -> any DewPageView)?
     let raccoon = self.page.raccoon, tab = self.page.tab
     // The Agents hub's pages: an agent thread's chat, Agents at work, `dew://agents`, and a setup's live chat in the hub's
-    // middle (`ShellExtras.agentPage`); nil for every other page.
+    // middle (`ShellExtras.agentPage`), or local agent pages (`LocalAgentHubIntegration.agentPage`).
     let agent = AppExtras.shell?.agentPage(app: app, tab: tab, page: page, liveChat: self.page.hubLiveChat)
+      ?? LocalAgentHubIntegration.agentPage(app: app, tab: tab, page: page, liveChat: self.page.hubLiveChat)
     if self.page.hubLiveChat != nil, let agent {
       // A setup started in the hub over a chat with words: its own chat here, whatever the page under it is (Agents at
       // work too).

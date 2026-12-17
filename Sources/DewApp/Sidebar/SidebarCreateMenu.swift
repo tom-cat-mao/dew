@@ -392,7 +392,11 @@ final class SidebarCreateButton: NSView, NSPopoverDelegate {
     guard !app.isClosed, app.isActiveWindow, item.isEnabled(in: app) else { return }
     // In Agents a new page is a new chat: the hub's list has New chat, never New Page (its pages are threads').
     if item.isNewChat(in: app) {
-      AppExtras.sidebar?.newHubChat(in: app)
+      if let sidebar = AppExtras.sidebar {
+        sidebar.newHubChat(in: app)
+      } else {
+        LocalAgentHubIntegration.newHubChat(in: app)
+      }
       return
     }
     app.commandSystem?.env.run(item.command)

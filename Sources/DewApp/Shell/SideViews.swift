@@ -94,9 +94,8 @@ final class SideViews: NSView {
     } else if app.rightPanel.sideViewType == .home {
       view = SplitHome(app: app)
     } else if app.rightPanel.sideViewType == .assistant {
-      // Ask Dew: Dew Agent's chat (`ShellExtras.askDewPanel`), or, in a build without it, the panel with only its
-      // composer (`AskDewPanel`).
-      view = AppExtras.shell?.askDewPanel(app: app) ?? AskDewPanel(app: app)
+      // Ask Dew: Dew Agent's chat (`ShellExtras.askDewPanel`), or local agent chat (`LocalAgentHubIntegration.askDewPanel`).
+      view = AppExtras.shell?.askDewPanel(app: app) ?? LocalAgentHubIntegration.askDewPanel(app: app)
     } else if let built = ExtensionShellSlots.sideView(app: app) {
       view = built
     } else {

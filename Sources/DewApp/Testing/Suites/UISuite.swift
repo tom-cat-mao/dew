@@ -2297,6 +2297,8 @@ final class UISuites: E2ESuiteProvider {
       addDownloadsGlyphTests(s)
       // MARK: The right panel's Downloads: Clear all, a finished row, Back (UIDownloadsPanelTests.swift)
       addDownloadsPanelTests(s)
+      // MARK: Native local-agent chat UI and fake runtime (LocalAgentE2ETests.swift)
+      addLocalAgentTests(s)
       // MARK: Tips: hints as toasts and card models, the tour in the Playground; run with --hints (UIHintsTests.swift)
       addHintsTests(s)
 
