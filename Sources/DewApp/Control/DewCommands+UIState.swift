@@ -147,6 +147,10 @@ extension DewCommands {
   /// anyone, a count in its place.
   static func commandBar(_ model: LazySearchModel) -> DewUIState.CommandBar {
     let options = model.flatOptions
+    if holdsPrivatePages && model.isPrivate {
+      return DewUIState.CommandBar(text: "", placeholder: "", filter: nil, completion: nil, private: true,
+                                   selected: nil, rowCount: options.count, rows: [], unlisted: nil, unlistedWhy: nil)
+    }
     let selected = options.isEmpty ? nil : min(max(model.highlightedIndex, 0), options.count - 1)
     var unlisted = 0
     let rows: [DewUIState.Row] = options.prefix(DewUIState.maxRows).enumerated().compactMap { i, option in
@@ -230,8 +234,16 @@ extension DewCommands {
     let area = app.focusedArea.rawValue
     guard let responder = window.firstResponder else { return DewUIState.Focus(kind: "none", area: area) }
     // The window asked about: the page may be in another window than the first.
-    if Self.showsRecoveryCode(windowState(of: window) ?? app) {
+    let targetState = windowState(of: window) ?? app
+    if Self.showsRecoveryCode(targetState) {
       return DewUIState.Focus(kind: "field", area: area, label: "the recovery code page", value: nil, secure: true, view: "RecoveryCodePageView")
+    }
+    if Self.holdsPrivatePages {
+      let isPrivate = Self.isPrivateWindow(targetState)
+        || (app.effects.miniWindows.tabID(for: window).flatMap(app.tab).map { Self.isPrivatePage($0, app: app) } == true)
+      if isPrivate {
+        return DewUIState.Focus(kind: "private", area: area, label: Self.privateWorkspaceName, value: nil, secure: true)
+      }
     }
     // In one of Dew's agents pages: that it's there, nothing of what's in it (`HiddenFromAgents`).
     if let view = responder as? NSView, HiddenFromAgents.covers(view) {

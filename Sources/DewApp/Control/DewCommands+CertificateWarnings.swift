@@ -29,7 +29,11 @@ extension DewCommands {
       tabs = shown.filter { workspace == nil || $0.workspace === workspace }
     }
     var seen = Set<UUID>()
-    return tabs.filter { seen.insert($0.id).inserted }.flatMap { tab in
+    return tabs.filter {
+      guard seen.insert($0.id).inserted else { return false }
+      if Self.holdsPrivatePages, ($0.isPrivatePage || app.runtime.dewAgentIsOff(on: $0)) { return false }
+      return true
+    }.flatMap { tab in
       var found = app.runtime.popupCertificateWarnings(over: tab).map { CertificateWarning(tab: tab, popup: $0.popup, error: $0.error) }
       if let error = tab.liveState.loadState.error, ErrorPageContent.NetError.certErrors.contains(error.code) {
         found.append(CertificateWarning(tab: tab, popup: nil, error: error))

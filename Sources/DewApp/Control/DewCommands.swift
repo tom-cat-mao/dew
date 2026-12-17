@@ -95,7 +95,7 @@ final class DewCommands {
   /// through `dew mcp` (`forAgentTool`), or a shell's `dew` under a known agent's own process
   /// (`AgentIdentity.isAgentsOwnProcess`). What only `dew mcp` changes (its sessions, files and `-o`) stays on
   /// `forAgentTool`. The person's own terminal, or an editor's terminal they type in, isn't one.
-  static var fromAgent: Bool { forAgentTool || caller?.isAgentsOwnProcess == true }
+  static var fromAgent: Bool { forAgentTool || caller?.isAgentsOwnProcess == true || localAgentContext != nil }
   /// Dew Agent's own step, which keeps its own rules (`DewAgentPolicy`) and its files answer.
   static var isDewAgentCall: Bool { caller.map(AgentPermissions.isDewAgent) ?? false }
   /// An outside agent's call through `dew mcp`: what only `dew mcp` refuses, such as other apps' links (`OtherAppLinks`).
@@ -446,7 +446,8 @@ final class DewCommands {
     }
     let listed = try listedWorkspaces()
     let everything = app.workspaces + app.archivedWorkspaces
-    switch DewReference.find(ref, numbered: listed.map(\.id), among: everything.map { .init(id: $0.id, title: $0.title) }, partialTitles: partialTitles) {
+    let searchable = Self.holdsPrivatePages ? everything.filter { !$0.isPrivate } : everything
+    switch DewReference.find(ref, numbered: listed.map(\.id), among: searchable.map { .init(id: $0.id, title: $0.title) }, partialTitles: partialTitles) {
     case .found(let id):
       guard let match = everything.first(where: { $0.id == id }) else { throw Failure("that workspace is gone") }
       return match
@@ -497,10 +498,12 @@ final class DewCommands {
       // Kept as a page (Keep as page, Pop out, Send to side): the same browser is a page's now, and its ref goes there.
       if let tab = app.runtime.tab(forBrowser: id) {
         let page = try resolveTab(tab.id.uuidString)
+        try refusePrivatePage(page)
         Self.notice?("\(ref) is a page now (\(Self.shortID(page.id))): it was kept as a page")
         return page
       }
       let opener = PopupOpeners.shared.opener(of: id).flatMap { app.tab($0) }
+        .flatMap { !Self.holdsPrivatePages || !Self.isPrivatePage($0, app: app) ? $0 : nil }
       throw Failure("\(ref) is closed" + (opener.map { "; its page is \(Self.shortID($0.id))" } ?? "") + " (dew tabs lists the pages and their pop-ups)")
     }
     // The opener as this caller may name it: a session's, a thread's or a worker's own page, never another's.
@@ -1141,6 +1144,7 @@ extension DewCommands {
         if !args.has("background") { app.goToWorkspace(quick.id, opensNewPage: false) }
         return Output("pages without a home go in \(Workspace.quickTitle) (\(Self.shortID(quick.id)))", data: ["id": quick.id.uuidString, "quick": true])
       }
+      if Self.fromAgent, args.has("private") { throw Failure(Self.privateWorkspaceRefusal, code: 3) }
       let title = rest.joined(separator: " ")
       guard let id = app.createWorkspace(title: title.isEmpty ? "New Workspace" : title, icon: args[option: "icon"] ?? "",
                                          isPrivate: args.has("private"), switchTo: !args.has("background"))
@@ -1148,6 +1152,7 @@ extension DewCommands {
       return Output("made workspace \(Self.shortID(id))", data: ["id": id.uuidString])
     case "go", "open", "switch":
       let w = try namedWorkspace(rest, "go")
+      try refusePrivateWorkspace(w)
       // A hub session's Agents is its page (`dew go`), not the hub's own main page as the person left it.
       if sessionThread != nil, w.id == Workspace.agentsWorkspaceId { throw Self.sessionShowsItsPageWithGo }
       app.goToWorkspace(w.id, opensNewPage: false)
@@ -1155,29 +1160,47 @@ extension DewCommands {
     case "rename":
       guard rest.count >= 2 else { throw Failure("usage: dew workspaces rename <ws> <title>", code: 2) }
       let w = try workspace(rest[0], partialTitles: false)
+      try refusePrivateWorkspace(w)
       guard let model = app.library.workspace(withID: w.id) else { throw Failure("that workspace is gone") }
       app.actions.editWorkspace(model, title: rest.dropFirst().joined(separator: " "))
       return Output("renamed to \(model.displayTitle)", data: ["id": w.id.uuidString, "title": model.displayTitle])
     case "archive":
       let w = try namedWorkspace(rest, "archive", partialTitles: false)
+      try refusePrivateWorkspace(w)
       guard !w.isBuiltIn else { throw Failure("\(w.title) is one of Dew's own and can't be archived") }
       app.archiveWorkspace(w.id)
       return Output("archived \(w.title)", data: ["id": w.id.uuidString])
     case "unarchive":
       let w = try namedWorkspace(rest, "unarchive")
+      try refusePrivateWorkspace(w)
       app.unarchiveWorkspace(w.id)
       return Output("brought back \(w.title)", data: ["id": w.id.uuidString])
     case "delete":
       let w = try namedWorkspace(rest, "delete", partialTitles: false)
+      try refusePrivateWorkspace(w)
       guard !w.isBuiltIn else { throw Failure("\(w.title) is one of Dew's own and can't be deleted") }
       app.deleteWorkspace(w.id, undoable: true)
       return Output("deleted \(w.title) (dew run undoLastAction brings it back)", data: ["id": w.id.uuidString])
     case "next":
+      try refusePrivateWindow(app)
+      if Self.holdsPrivatePages, let current = app.currentWorkspace {
+        let visible = app.library.visibleWorkspacesInThisWindow
+        if let idx = visible.firstIndex(of: current), !visible.isEmpty, visible[(idx + 1) % visible.count].isPrivate {
+          throw Failure(Self.privateWorkspaceRefusal, code: 3)
+        }
+      }
       app.actions.goToNextWorkspace(opensNewPage: false)
-      return Output("now in \(app.currentWorkspace?.displayTitle ?? "—")")
+      return Output("now in \(Self.shownWorkspaceName(app.currentWorkspace) ?? "—")")
     case "previous", "prev":
+      try refusePrivateWindow(app)
+      if Self.holdsPrivatePages, let current = app.currentWorkspace {
+        let visible = app.library.visibleWorkspacesInThisWindow
+        if let idx = visible.firstIndex(of: current), !visible.isEmpty, visible[(idx - 1 + visible.count) % visible.count].isPrivate {
+          throw Failure(Self.privateWorkspaceRefusal, code: 3)
+        }
+      }
       app.actions.goToPreviousWorkspace(opensNewPage: false)
-      return Output("now in \(app.currentWorkspace?.displayTitle ?? "—")")
+      return Output("now in \(Self.shownWorkspaceName(app.currentWorkspace) ?? "—")")
     default:
       throw Failure("no workspaces command \"\(verb)\"", code: 2)
     }
@@ -1306,7 +1329,14 @@ extension DewCommands {
     if args[option: "workspace"] == nil, Self.threadPages == nil { try ensureAutomaticSession() }
     let thread = args[option: "workspace"] == nil ? Self.threadPages ?? sessionThreadPlacement : nil
     if let refusal = thread?.refusal { throw Failure(refusal) }
-    let named = try args[option: "workspace"].map { try workspace($0).id }
+    let named = try args[option: "workspace"].map {
+      let w = try workspace($0)
+      try refusePrivateWorkspace(w)
+      return w.id
+    }
+    if named == nil && thread == nil && sessionWorkspace == nil {
+      try refusePrivateWindow(app)
+    }
     if named == Workspace.agentsWorkspaceId, Self.threadPages == nil { throw Self.agentsNotAWorkspace }
     let workspaceID = named ?? thread?.workspace ?? sessionWorkspace?.id
     // In a session, never by switching the person's window: the session's own window shows it (`showInSession`).
@@ -1618,8 +1648,11 @@ extension DewCommands {
         target = .page(page.id); targetWorkspace = page.workspaceID; targetPage = page
       } else if let workspaceRef {
         let w = try workspace(workspaceRef, partialTitles: false)
+        try refusePrivateWorkspace(w)
         target = .workspace(w.id); targetWorkspace = w.id
       }
+    } else {
+      try refusePrivateWindow(try app)
     }
     // Many act on the page in front (reload, close, back): not while the person has it. A named page waits for itself,
     // as `close` does.
@@ -1643,6 +1676,7 @@ extension DewCommands {
     try requireNoAgentQuestion()
     // Not while another device's key request is up: its answer is the person's.
     try requireNoKeyRequest()
+    try refusePrivateWindow(try app)
     // Dew's shortcuts often act on the page in front (⌘R, ⌘W, ⌘[), and keys Dew doesn't use go to it: not while the
     // person has it. What's in front and what the keys mean are read after.
     let waited = try await waitForPersonOnPageInFront()

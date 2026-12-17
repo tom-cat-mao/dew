@@ -8,6 +8,7 @@ extension DewCommands {
   /// opener's).
   func popups(over summary: TabSummary) -> [TabRuntime.AgentPopup] {
     guard summary.popup == nil, let app = try? app, let tab = app.library.tab(withID: summary.id) else { return [] }
+    if Self.holdsPrivatePages, Self.isPrivatePage(summary, app: app) { return [] }
     return app.runtime.agentPopups(of: tab).filter { !HiddenFromAgents.hides($0.handle.state.url) }
   }
 

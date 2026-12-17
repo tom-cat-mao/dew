@@ -145,4 +145,190 @@ final class InAppMCPEndpointTests: XCTestCase {
     XCTAssertNil(LoopbackPeer.pid(serverPort: serverPort, clientPort: clientPort,
                                   root: AgentSession(pid: 999_999, started: 1)))
   }
+
+  func testCloseCancelsInFlightAndRefusesQueuedHandlers() async throws {
+    let runID = UUID()
+    let token = InAppRunToken.generate()
+    let startedExp = expectation(description: "backend.run started")
+    let release = DispatchSemaphore(value: 0)
+    let observedCancel = Box<DewMCPCancellation?>(nil)
+    let runCount = Box(0)
+
+    let backend = DewMCPServer.Backend(
+      catalog: { _ in Self.catalog },
+      run: { _, _, cancel, _ in
+        runCount.set(runCount.get() + 1)
+        observedCancel.set(cancel)
+        startedExp.fulfill()
+        _ = release.wait(timeout: .now() + 5)
+        return DewResponse(exitCode: 0, stdout: "done")
+      },
+      cwd: "/tmp",
+      timeout: 5
+    )
+    let endpoint = try InAppMCPEndpoint(runID: runID, token: token, backend: backend)
+    endpoint.activate(peerTrust: InAppMCPPeerTrust(resolvePeer: { _, _ in 4242 }, isAllowed: { _ in true }))
+    defer {
+      release.signal()
+      endpoint.close()
+    }
+
+    let inFlight = Task.detached {
+      var req = URLRequest(url: endpoint.url)
+      req.httpMethod = "POST"
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = try? JSONSerialization.data(withJSONObject: [
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": [
+          "name": "open",
+          "arguments": ["args": ["https://example.com"]],
+          "_meta": [
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": [:],
+          ],
+        ],
+      ])
+      _ = try? await URLSession.shared.data(for: req)
+    }
+
+    await fulfillment(of: [startedExp], timeout: 3)
+    endpoint.close()
+    XCTAssertTrue(endpoint.isClosed)
+    XCTAssertEqual(observedCancel.get()?.isCancelled, true, "close() must cancel in-flight DewMCPCancellation")
+    release.signal()
+    await inFlight.value
+
+    // Any subsequent request after close fails to connect and never increments runCount.
+    var postClose = URLRequest(url: endpoint.url)
+    postClose.httpMethod = "POST"
+    postClose.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    postClose.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    postClose.httpBody = try? JSONSerialization.data(withJSONObject: [
+      "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+      "params": [
+        "name": "open",
+        "arguments": ["args": ["https://example.com"]],
+        "_meta": [
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": [:],
+        ],
+      ],
+    ])
+    let afterClose = try? await URLSession.shared.data(for: postClose)
+    XCTAssertNil(afterClose)
+    XCTAssertEqual(runCount.get(), 1)
+  }
+
+  func testConcurrentCloseAndServe() async throws {
+    for _ in 0..<15 {
+      let runID = UUID()
+      let token = InAppRunToken.generate()
+      let executedAfterClose = Box(false)
+      let endpoint = try InAppMCPEndpoint(
+        runID: runID,
+        token: token,
+        backend: DewMCPServer.Backend(
+          catalog: { _ in Self.catalog },
+          run: { _, _, cancel, _ in
+            if cancel.isCancelled { executedAfterClose.set(true) }
+            return DewResponse(exitCode: 0, stdout: "ok")
+          },
+          cwd: "/tmp",
+          timeout: 5
+        )
+      )
+      endpoint.activate(peerTrust: InAppMCPPeerTrust(resolvePeer: { _, _ in 4242 }, isAllowed: { _ in true }))
+
+      await withTaskGroup(of: Void.self) { group in
+        for i in 0..<6 {
+          group.addTask {
+            var req = URLRequest(url: endpoint.url)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: [
+              "jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
+              "params": [
+                "name": "open",
+                "arguments": ["args": ["https://example.com"]],
+                "_meta": [
+                  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                  "io.modelcontextprotocol/clientCapabilities": [:],
+                ],
+              ],
+            ])
+            _ = try? await URLSession.shared.data(for: req)
+          }
+        }
+        group.addTask {
+          try? await Task.sleep(for: .milliseconds(2))
+          endpoint.close()
+        }
+      }
+      endpoint.close()
+      XCTAssertTrue(endpoint.isClosed)
+      XCTAssertFalse(executedAfterClose.get())
+    }
+  }
+
+  func testChunkedBodyCapAndSplitHeader() throws {
+    let runID = UUID()
+    let token = InAppRunToken.generate()
+    let recorded = Box<[DewRequest]>([])
+    let endpoint = try InAppMCPEndpoint(runID: runID, token: token, backend: Self.backend(recorded: recorded))
+    endpoint.activate(peerTrust: InAppMCPPeerTrust(resolvePeer: { _, _ in getpid() }, isAllowed: { _ in true }))
+    defer { endpoint.close() }
+
+    func sendRaw(_ chunks: [Data]) throws -> String {
+      let fd = socket(AF_INET, SOCK_STREAM, 0)
+      XCTAssertGreaterThanOrEqual(fd, 0)
+      defer { Darwin.close(fd) }
+      var addr = sockaddr_in()
+      addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+      addr.sin_family = sa_family_t(AF_INET)
+      addr.sin_addr.s_addr = in_addr_t(0x7F000001).bigEndian
+      addr.sin_port = endpoint.port.bigEndian
+      let rc = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+      }
+      XCTAssertEqual(rc, 0)
+      for chunk in chunks {
+        chunk.withUnsafeBytes { buf in
+          var sent = 0
+          while sent < buf.count {
+            let n = Darwin.send(fd, buf.baseAddress! + sent, buf.count - sent, 0)
+            if n <= 0 { break }
+            sent += n
+          }
+        }
+        usleep(2_000)
+      }
+      var response = Data()
+      var buf = [UInt8](repeating: 0, count: 4096)
+      while true {
+        let n = Darwin.recv(fd, &buf, buf.count, 0)
+        if n > 0 { response.append(contentsOf: buf[0..<n]); continue }
+        break
+      }
+      return String(decoding: response, as: UTF8.self)
+    }
+
+    // 1. Valid chunked request with chunk header split across sends.
+    let json = #"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+    let hexLen = String(json.utf8.count, radix: 16)
+    let ok = try sendRaw([
+      Data("POST \(endpoint.path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(token)\r\nTransfer-Encoding: chunked\r\n\r\n\(hexLen)".utf8),
+      Data("\r\n\(json)\r\n0\r\n\r\n".utf8),
+    ])
+    XCTAssertTrue(ok.hasPrefix("HTTP/1.1 200 OK"), ok)
+
+    // 2. Oversized chunked request (single chunk > maxBodyBytes) is rejected with 400.
+    let tooBigHex = String(HTTPRequest.maxBodyBytes + 1, radix: 16)
+    let rejected = try sendRaw([
+      Data("POST \(endpoint.path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(token)\r\nTransfer-Encoding: chunked\r\n\r\n\(tooBigHex)\r\n".utf8),
+    ])
+    XCTAssertTrue(rejected.hasPrefix("HTTP/1.1 400 Bad Request"), rejected)
+    XCTAssertEqual(recorded.get().count, 0)
+  }
 }

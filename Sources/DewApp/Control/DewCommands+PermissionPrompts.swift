@@ -24,9 +24,20 @@ extension DewCommands {
   /// Every question open, in every window: the front window's first, the top one of each first (its centered cards, then
   /// its corner cards, newest first).
   func openQuestions(_ app: AppState) -> [OpenQuestion] {
-    questionPresenters(app).flatMap { presenter in
-      (presenter.stack.reversed() + presenter.corner.reversed()).map {
-        OpenQuestion(modal: $0, presenter: presenter, tabID: presenter.asker(of: $0))
+    let privatePresenters: Set<ObjectIdentifier> = Self.holdsPrivatePages
+      ? Set(app.allWindows.filter(Self.isPrivateWindow).flatMap { state in
+        ([state.cards.windowPresenter] + state.cards.shownPageLists).map { ObjectIdentifier($0) }
+      })
+      : []
+    return questionPresenters(app).flatMap { presenter in
+      (presenter.stack.reversed() + presenter.corner.reversed()).compactMap { modal -> OpenQuestion? in
+        let tabID = presenter.asker(of: modal)
+        if Self.holdsPrivatePages {
+          if privatePresenters.contains(ObjectIdentifier(presenter)) { return nil }
+          if let tabID, let tab = app.library.tab(withID: tabID),
+             tab.isPrivatePage || app.runtime.dewAgentIsOff(on: tab) { return nil }
+        }
+        return OpenQuestion(modal: modal, presenter: presenter, tabID: tabID)
       }
     }
   }

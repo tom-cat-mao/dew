@@ -7,6 +7,7 @@ import DewCore
 extension DewCommands {
   func pointAtUI(_ args: DewArguments) async throws -> Output {
     let window = try uiPointWindow(args)
+    try refusePrivateWindow(window)
     guard let given = args.positionals.first else { return listUIAnchors(in: window) }
     for option in ["at", "id"] where args[option: option] != nil { throw Failure("--ui takes a label or --note, --for, and --window or --tab", code: 2) }
     for option in ["arrow", "site"] where args.has(option) { throw Failure("--ui takes a label or --note, --for, and --window or --tab", code: 2) }

@@ -40,6 +40,30 @@ extension DewCommands {
     if showsPrivate { throw Failure(Self.privatePageRefusal, code: 3) }
   }
 
+  /// Whether `state` is currently showing a private page or a private workspace.
+  static func isPrivateWindow(_ state: AppState) -> Bool {
+    state.currentWorkspace?.isPrivate == true || state.windowVisibleTabs.contains { state.runtime.dewAgentIsOff(on: $0) }
+  }
+
+  /// Refuses driving or reading `window` while it shows a private page or a private workspace (including mini-windows).
+  func refusePrivateWindow(_ window: NSWindow) throws {
+    guard Self.holdsPrivatePages else { return }
+    if let state = windowState(of: window) {
+      try refusePrivateWindow(state)
+      return
+    }
+    if let app = try? app, let tabID = app.effects.miniWindows.tabID(for: window), let tab = app.tab(tabID),
+       Self.isPrivatePage(tab, app: app) {
+      throw Failure(Self.privatePageRefusal, code: 3)
+    }
+  }
+
+  /// Refuses a whole private workspace to a command from outside the app.
+  func refusePrivateWorkspace(_ workspace: WorkspaceSummary) throws {
+    guard Self.holdsPrivatePages, workspace.isPrivate else { return }
+    throw Failure(Self.privateWorkspaceRefusal, code: 3)
+  }
+
   /// A private page's `dew tabs` row: its number alone, counted, never its title, address or id.
   static func privateTabRow(number: Int?) -> (row: [String], data: [String: Any]) {
     var data: [String: Any] = ["private": true]

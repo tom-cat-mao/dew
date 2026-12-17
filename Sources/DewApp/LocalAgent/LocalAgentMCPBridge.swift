@@ -37,9 +37,15 @@ final class LocalAgentMCPBridge {
     }
     let run: @Sendable (DewRequest, TimeInterval, DewMCPCancellation, @escaping @Sendable (DewLine) -> Void) throws -> DewResponse = {
       [weak self] request, timeout, cancel, heard in
+      if cancel.isCancelled { throw DewToolFailure("canceled", code: 1) }
       let box = ResultBox()
       let semaphore = DispatchSemaphore(value: 0)
       let task = Task { @MainActor [weak self] in
+        if Task.isCancelled || cancel.isCancelled {
+          box.set(.failure(DewToolFailure("canceled", code: 1)))
+          semaphore.signal()
+          return
+        }
         guard let self, let service = self.service else {
           box.set(.failure(DewToolFailure("Dew is still starting", code: 3)))
           semaphore.signal()

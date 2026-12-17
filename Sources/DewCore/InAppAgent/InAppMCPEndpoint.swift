@@ -109,15 +109,25 @@ public final class InAppMCPEndpoint: @unchecked Sendable {
   public let port: UInt16
   public var url: URL { URL(string: "http://127.0.0.1:\(port)\(path)")! }
 
+  private final class Gate: @unchecked Sendable {
+    let lock = NSLock()
+    var closed = false
+    var activeCancellations: [ObjectIdentifier: DewMCPCancellation] = [:]
+  }
+
   private let backend: DewMCPServer.Backend
   private let server: DewMCPServer
   private let queue: DispatchQueue
-  private let lock = NSLock()
+  private let gate = Gate()
+  private var lock: NSLock { gate.lock }
   private var listener: Int32
   private var acceptSource: DispatchSourceRead?
   private var peerTrust: InAppMCPPeerTrust?
   private var activeClients: Set<Int32> = []
-  private var closed = false
+  private var closed: Bool {
+    get { gate.closed }
+    set { gate.closed = newValue }
+  }
 
   public init(runID: UUID, token: String = InAppRunToken.generate(), backend: DewMCPServer.Backend,
               serverVersion: String = "1") throws {
@@ -126,7 +136,35 @@ public final class InAppMCPEndpoint: @unchecked Sendable {
     self.path = "/runs/\(runID.uuidString)/mcp"
     self.backend = backend
     self.queue = DispatchQueue(label: "dew.local-agent.mcp.\(runID.uuidString)", qos: .userInitiated, attributes: .concurrent)
-    self.server = DewMCPServer(backend: backend, serverVersion: serverVersion)
+    let gate = self.gate
+    let guardedBackend = DewMCPServer.Backend(
+      catalog: { way in
+        gate.lock.lock()
+        let isClosed = gate.closed
+        gate.lock.unlock()
+        guard !isClosed else { throw DewToolFailure("endpoint closed", code: 1) }
+        return try backend.catalog(way)
+      },
+      run: { request, timeout, cancel, heard in
+        gate.lock.lock()
+        if gate.closed || cancel.isCancelled {
+          gate.lock.unlock()
+          throw DewToolFailure("canceled", code: 1)
+        }
+        let key = ObjectIdentifier(cancel)
+        gate.activeCancellations[key] = cancel
+        gate.lock.unlock()
+        defer {
+          gate.lock.lock()
+          gate.activeCancellations.removeValue(forKey: key)
+          gate.lock.unlock()
+        }
+        return try backend.run(request, timeout, cancel, heard)
+      },
+      cwd: backend.cwd,
+      timeout: backend.timeout
+    )
+    self.server = DewMCPServer(backend: guardedBackend, serverVersion: serverVersion)
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { throw NSError(domain: "InAppMCP", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Couldn't make MCP listener"]) }
     var reuse: Int32 = 1
@@ -175,7 +213,7 @@ public final class InAppMCPEndpoint: @unchecked Sendable {
 
   public func activate(peerTrust: InAppMCPPeerTrust) {
     lock.lock()
-    guard !closed, acceptSource == nil else { lock.unlock(); return }
+    guard !closed, acceptSource == nil, listener >= 0 else { lock.unlock(); return }
     self.peerTrust = peerTrust
     let fd = listener
     let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
@@ -192,24 +230,30 @@ public final class InAppMCPEndpoint: @unchecked Sendable {
     closed = true
     let source = acceptSource
     acceptSource = nil
-    let clients = activeClients
-    activeClients.removeAll()
-    let hadSource = source != nil
     let fd = listener
     listener = -1
+    let cancellations = Array(gate.activeCancellations.values)
+    gate.activeCancellations.removeAll()
+    // Wake blocked readers while holding `lock` so `serve` cannot close a descriptor and allow OS FD reuse first.
+    for client in activeClients { shutdown(client, SHUT_RDWR) }
+    activeClients.removeAll()
     lock.unlock()
-    if hadSource {
-      source?.cancel()
+    if let source {
+      source.cancel()
     } else if fd >= 0 {
       Darwin.close(fd)
     }
-    // Wake blocked readers; the serve task owns closing its socket (avoids closing a reused descriptor).
-    for client in clients { shutdown(client, SHUT_RDWR) }
+    for cancellation in cancellations { cancellation.cancel() }
   }
 
   private func acceptConnections() {
     while true {
-      let client = accept(listener, nil, nil)
+      let fd: Int32 = {
+        lock.lock(); defer { lock.unlock() }
+        return closed ? -1 : listener
+      }()
+      guard fd >= 0 else { return }
+      let client = accept(fd, nil, nil)
       guard client >= 0 else {
         if errno == EINTR { continue }
         return
@@ -220,16 +264,20 @@ public final class InAppMCPEndpoint: @unchecked Sendable {
       let trust = peerTrust
       lock.unlock()
       queue.async { [weak self] in
-        self?.serve(client, trust: trust)
-        self?.lock.lock()
-        self?.activeClients.remove(client)
-        self?.lock.unlock()
+        guard let self else { Darwin.close(client); return }
+        self.serve(client, trust: trust)
       }
     }
   }
 
   private func serve(_ client: Int32, trust: InAppMCPPeerTrust?) {
-    defer { Darwin.close(client) }
+    defer {
+      lock.lock()
+      activeClients.remove(client)
+      Darwin.close(client)
+      lock.unlock()
+    }
+    guard !isClosed else { return }
     _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK)
     var noSigPipe: Int32 = 1
     setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -238,9 +286,10 @@ public final class InAppMCPEndpoint: @unchecked Sendable {
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
     guard let request = HTTPRequest.read(from: client) else {
-      respond(client, status: 400, "Bad Request", body: Data("bad request".utf8))
+      if !isClosed { respond(client, status: 400, "Bad Request", body: Data("bad request".utf8)) }
       return
     }
+    guard !isClosed else { return }
     let segments = request.path.split(separator: "/", omittingEmptySubsequences: true)
     let isRunPath = segments.count == 3 && segments[0].lowercased() == "runs"
       && segments[1].caseInsensitiveCompare(runID.uuidString) == .orderedSame
@@ -373,17 +422,20 @@ struct HTTPRequest {
       headers[key] = value
     }
     var body = Data(data[headerRange.upperBound...])
-    let contentLength = headers["content-length"].flatMap { Int($0) } ?? 0
     if headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
       guard let decoded = readChunked(fd: fd, initial: body) else { return nil }
       body = decoded
-    } else if contentLength > 0 {
-      while body.count < contentLength {
-        if body.count > 64 * 1024 * 1024 { return nil }
-        if !readMore() { return nil }
-        body = Data(data[headerRange.upperBound...])
+    } else if let rawLength = headers["content-length"] {
+      guard let contentLength = Int(rawLength), contentLength >= 0, contentLength <= maxBodyBytes else { return nil }
+      if contentLength > 0 {
+        while body.count < contentLength {
+          if !readMore() { return nil }
+          body = Data(data[headerRange.upperBound...])
+        }
+        if body.count > contentLength { body = Data(body.prefix(contentLength)) }
+      } else {
+        body = Data()
       }
-      if body.count > contentLength { body = Data(body.prefix(contentLength)) }
     } else {
       body = Data()
     }
@@ -391,31 +443,47 @@ struct HTTPRequest {
     return HTTPRequest(method: String(parts[0]).uppercased(), path: path, headers: headers, body: body)
   }
 
+  static let maxBodyBytes = 64 * 1024 * 1024
+  private static let maxChunkHeaderBytes = 16 * 1024
+
   private static func readChunked(fd: Int32, initial: Data) -> Data? {
     var input = initial
     var output = Data()
     var buffer = [UInt8](repeating: 0, count: 16 * 1024)
-    func ensure(_ minimum: Int) -> Bool {
-      while input.count < minimum {
+    func readMore() -> Bool {
+      while true {
         let count = buffer.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, 0) }
-        if count > 0 { input.append(contentsOf: buffer[0..<count]); continue }
+        if count > 0 { input.append(contentsOf: buffer[0..<count]); return true }
         if count < 0, errno == EINTR { continue }
         return false
       }
+    }
+    func ensure(_ minimum: Int) -> Bool {
+      while input.count < minimum {
+        if !readMore() { return false }
+      }
       return true
     }
+    let crlf = Data("\r\n".utf8)
     while true {
-      guard let lineEnd = input.range(of: Data("\r\n".utf8)) else { return nil }
+      while input.range(of: crlf) == nil {
+        if input.count > maxChunkHeaderBytes { return nil }
+        if !readMore() { return nil }
+      }
+      guard let lineEnd = input.range(of: crlf) else { return nil }
       let line = String(decoding: input[input.startIndex..<lineEnd.lowerBound], as: UTF8.self)
-      let size = Int(line.split(separator: ";").first.flatMap { Int($0, radix: 16) } ?? -1)
-      guard size >= 0, size <= 64 * 1024 * 1024 else { return nil }
+      let hex = line.split(separator: ";", maxSplits: 1).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+      guard !hex.isEmpty, let size = Int(hex, radix: 16), size >= 0,
+            size <= maxBodyBytes, output.count <= maxBodyBytes - size else { return nil }
       input.removeSubrange(input.startIndex..<lineEnd.upperBound)
       guard ensure(size + 2) else { return nil }
+      let crIndex = input.index(input.startIndex, offsetBy: size)
+      let lfIndex = input.index(after: crIndex)
+      guard input[crIndex] == 0x0D, input[lfIndex] == 0x0A else { return nil }
       if size > 0 {
         output.append(input.prefix(size))
-        input.removeFirst(size)
       }
-      input.removeFirst(min(2, input.count))
+      input.removeFirst(size + 2)
       if size == 0 { return output }
     }
   }

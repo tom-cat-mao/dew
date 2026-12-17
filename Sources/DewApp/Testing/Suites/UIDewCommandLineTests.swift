@@ -2270,6 +2270,100 @@ extension UISuites {
       ctx.expectEqual(await dew("click", "#hit", "--tab", id).status, 0, "dew click after that")
       ctx.expectEqual(await dew("js", "window.__hits", "--tab", id).json as? Int, 2, "the click got there")
     }
+
+    s.test("dew cli: agents and outside callers refuse private pages, windows and workspaces across ui, workspace and open paths",
+           timeout: 120, requires: [.shellDriver, .fixtures, .realEngine]) { [self] ctx in
+      let (d, _) = try await ctx.shell()
+      let delegate = try ctx.unwrap(NSApp.delegate as? AppDelegate, "app delegate")
+      let app = try ctx.unwrap(delegate.appState, "app state")
+      let (dewArgs, scratch) = try await dewTool(ctx, delegate)
+      let previous = app.currentWorkspace
+      ctx.onCleanup { if let previous { app.actions.goToWorkspace(previous) } }
+
+      let normalWS = try await ctx.workspace(d, "Public Workspace", tree: [("home", [])])
+      let normalPageID = try ctx.unwrap(normalWS["home"], "normal page")
+      await d.e2eSelectTab(id: normalPageID)
+      try await ctx.waitUntil("normal workspace active", timeout: 3) { d.e2eCurrentWorkspaceID() == normalWS.ws }
+
+      let privWS = try ctx.unwrap(app.actions.createPrivateWorkspace(), "private workspace")
+      ctx.onCleanup { await d.e2eDeleteWorkspace(id: privWS.id.uuidString) }
+      let privPage = try ctx.unwrap(app.actions.createTab(in: privWS, url: try ctx.fixture("/tab", ["n": "secret"]), switchToTab: true),
+                                    "private page")
+
+      let agentIdentity = AgentIdentity(name: "Test Agent", key: "test-agent", kind: .agent, session: Self.thisProcess())
+      @MainActor func asAgent(_ args: String..., mcp: Bool = false) async -> DewResult {
+        await DewCommands.$caller.withValue(agentIdentity) {
+          await DewCommands.$forAgentTool.withValue(mcp) {
+            await dewArgs(args)
+          }
+        }
+      }
+
+      // 1. Workspace enumeration hides private workspace name/id, and title/id lookups do not match it.
+      let listed = await asAgent("workspaces", mcp: true)
+      ctx.expectEqual(listed.status, 0, "workspaces lists")
+      ctx.expect(!listed.stdout.contains(privWS.id.uuidString) && !listed.stdout.contains(privWS.displayTitle),
+                 "private workspace id and title are omitted")
+      let privRows = (listed.json as? [[String: Any]] ?? []).filter { ($0["flags"] as? [String])?.contains("private") == true }
+      ctx.expectEqual(privRows.count, 1, "one private workspace counted")
+      let privNumber = try ctx.unwrap(privRows.first?["number"] as? Int, "private workspace number").description
+
+      @MainActor func runAgent(_ argv: [String], mcp: Bool = true) async -> DewResult {
+        await DewCommands.$caller.withValue(agentIdentity) {
+          await DewCommands.$forAgentTool.withValue(mcp) {
+            await dewArgs(argv)
+          }
+        }
+      }
+
+      for argv in [
+        ["workspaces", "go", privNumber],
+        ["workspaces", "switch", privNumber],
+        ["workspaces", "open", privNumber],
+        ["workspaces", "archive", privNumber],
+        ["workspaces", "delete", privNumber],
+        ["workspaces", "rename", privNumber, "Renamed"],
+        ["workspaces", "go", privWS.id.uuidString],
+        ["open", "https://example.com", "--workspace", privNumber],
+        ["open", "https://example.com", "--workspace", privWS.id.uuidString],
+        ["workspaces", "new", "Secret", "--private"],
+      ] {
+        let res = await runAgent(argv, mcp: true)
+        ctx.expect(res.status != 0, "refused \(argv.joined(separator: " "))", res.stderr)
+      }
+
+      // 2. While private workspace is in front, ui click/type/key, point --ui, open, run, press, and screenshot are refused.
+      app.actions.goToWorkspace(privWS, opensNewPage: false)
+      try await ctx.waitUntil("private workspace in front", timeout: 3) { app.currentWorkspace === privWS }
+
+      for argv in [
+        ["ui", "click", "20,20"],
+        ["ui", "type", "hello"],
+        ["ui", "key", "escape"],
+        ["ui", "scroll", "50"],
+        ["point", "--ui"],
+        ["open", "https://example.com"],
+        ["press", "cmd+r"],
+        ["run", "reload"],
+        ["screenshot", scratch.appendingPathComponent("priv.png").path],
+        ["text", "--tab", privPage.id.uuidString],
+      ] {
+        let res = await runAgent(argv, mcp: true)
+        ctx.expect(res.status != 0, "private window refused \(argv.joined(separator: " "))", res.stderr)
+      }
+
+      // 3. ui state does not leak private page id or title.
+      let uiState = await runAgent(["ui", "state"], mcp: true)
+      ctx.expectEqual(uiState.status, 0, "ui state succeeds with redacted private fields")
+      ctx.expect(!uiState.stdout.contains(privPage.id.uuidString), "private page id not in ui state")
+
+      // 4. Non-agent CLI on a normal workspace continues to work.
+      app.actions.goToWorkspace(try ctx.unwrap(app.library.workspace(withID: UUID(uuidString: normalWS.ws)!), "normal ws"),
+                              opensNewPage: false)
+      try await ctx.waitUntil("normal workspace back in front", timeout: 3) { d.e2eCurrentWorkspaceID() == normalWS.ws }
+      let cliText = await dewArgs(["text", "--tab", normalPageID])
+      ctx.expect(cliText.status == 0, "non-agent CLI works on normal page", cliText.stderr)
+    }
   }
 }
 

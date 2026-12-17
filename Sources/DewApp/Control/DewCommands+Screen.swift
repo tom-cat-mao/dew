@@ -424,6 +424,7 @@ extension DewCommands {
   /// `uiPoint`'s checks of the window again (at `point`, or the keyboard's for nil), after something waited on the person
   /// (an extension's frame that asked): another question, a card or the person's page may have come up meanwhile.
   func uiRecheck(at point: NSPoint?, _ verb: String, in window: NSWindow) throws {
+    try refusePrivateWindow(window)
     if let point { try requireNotHidden(at: point, verb, in: window) }
     try requireNoSettingsInput()
     try requireNoAgentQuestion()
@@ -439,6 +440,7 @@ extension DewCommands {
   /// checks made again right before the input: a question may have come up meanwhile (one while this one asked, a page's
   /// permission question while the pointer moved).
   func uiPoint(_ target: String, _ verb: String, in window: NSWindow) async throws -> (NSPoint, x: Double, y: Double) {
+    try refusePrivateWindow(window)
     guard case .point(let x, let y) = DewArguments.coordinates(target) else {
       throw Failure("usage: dew ui \(verb) <x,y> (window points from the top-left)", code: 2)
     }
@@ -518,6 +520,7 @@ extension DewCommands {
     }
     let checked = under
     let closed = try await BackgroundMenuGuard.shared.watching {
+      try refusePrivateWindow(window)
       // Right before the click, with no await between: the page under it still the one checked.
       if let under = checked { try refuseMovedPage(under.browser, from: under.site) }
       guard let down = WindowInput.mouseEvent(.leftMouseDown, at: point, in: window),
@@ -601,6 +604,7 @@ extension DewCommands {
   /// `dew scroll` does a page: positive is down.
   func uiScroll(_ dy: Double, at target: String?) async throws -> Output {
     let window = try screenshotWindow(DewArguments())
+    try refusePrivateWindow(window)
     var point = NSPoint(x: window.frame.width / 2, y: window.frame.height / 2)
     if let target {
       guard case .point(let x, let y) = DewArguments.coordinates(target) else { throw Failure("--at needs x,y (window points from the top-left)", code: 2) }
@@ -611,7 +615,10 @@ extension DewCommands {
     // On a page the person has: when it's the agent's again.
     let waited = try await waitForPerson(at: point, in: window)
     // The person may have taken that page to another site meanwhile.
-    if waited != nil { try await requireAgentAccess(at: point, in: window) }
+    if waited != nil {
+      try refusePrivateWindow(window)
+      try await requireAgentAccess(at: point, in: window)
+    }
     try requireNoAgentQuestion()
     // Not over a card at the top right, nor while one of its controls has the keyboard: a scroll there could move its
     // answers under the person, as a click or a key there is refused.
@@ -625,8 +632,10 @@ extension DewCommands {
 
   func uiType(_ text: String) async throws -> Output {
     let window = try screenshotWindow(DewArguments())
+    try refusePrivateWindow(window)
     try requireKeysNotInHidden(window, "type")
     try await requireAgentAccessForKeys(in: window)
+    try refusePrivateWindow(window)
     try requireNoAgentQuestion()
     try requireNoPermissionQuestion(in: window)
     try requireNoNeedsYouCard(at: nil, in: window)
@@ -643,8 +652,10 @@ extension DewCommands {
 
   func uiKey(_ text: String) async throws -> Output {
     let window = try screenshotWindow(DewArguments())
+    try refusePrivateWindow(window)
     try requireKeysNotInHidden(window, "press keys")
     try await requireAgentAccessForKeys(in: window)
+    try refusePrivateWindow(window)
     try requireNoAgentQuestion()
     try requireNoPermissionQuestion(in: window)
     try requireNoNeedsYouCard(at: nil, in: window)
@@ -778,6 +789,7 @@ extension DewCommands {
         await Task.yield()
         try? await Task.sleep(for: .milliseconds(50))
       }
+      try refusePrivateWindow(window)
       try requireKeysNotInHidden(window, "press keys", key: shortcut)
       // Each key: an earlier one may have opened Settings › AI (its search, then Return, jumps there).
       try requireNoSettingsInput()
