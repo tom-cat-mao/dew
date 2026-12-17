@@ -1246,7 +1246,6 @@ enum GeneralPreferences {
     let localPrefs = app.services.localAgents?.preferences ?? LocalAgentPreferences(defaults: app.services.defaults)
     let localAgentsGroup = { () -> [Settings.Group] in
       let thinkingCases = LocalAgentThinkingLevel.allCases
-      let currentThinking = LocalAgentThinkingLevel.from(inApp: localPrefs.thinking)
       let tiers = LocalAgentPermissionTier.allCases
       let folderSubtitle = localPrefs.workingFolderPath ?? "App workspace"
       var rows: [Settings.Row] = [
@@ -1264,12 +1263,18 @@ enum GeneralPreferences {
                        control: .picker(id: "Default local agent",
                                         titles: InAppAgentKind.allCases.map(\.displayName),
                                         selected: { InAppAgentKind.allCases.firstIndex(of: localPrefs.defaultAgent) ?? 0 },
-                                        pick: { localPrefs.defaultAgent = InAppAgentKind.allCases[$0] })),
+                                        pick: {
+                                          localPrefs.defaultAgent = InAppAgentKind.allCases[$0]
+                                          built?.reload()
+                                        })),
           Settings.Row(title: "Default thinking level",
                        control: .picker(id: "Default thinking level",
                                         titles: thinkingCases.map(\.displayName),
-                                        selected: { thinkingCases.firstIndex(of: currentThinking) ?? 0 },
-                                        pick: { localPrefs.thinking = thinkingCases[$0].inAppThinking })),
+                                        selected: { thinkingCases.firstIndex(of: LocalAgentThinkingLevel.from(inApp: localPrefs.thinking)) ?? 0 },
+                                        pick: {
+                                          localPrefs.thinking = thinkingCases[$0].inAppThinking
+                                          built?.reload()
+                                        })),
           Settings.Row(title: "Working folder", subtitle: folderSubtitle,
                        control: .button(title: "Choose", prominent: false, id: "local-agents-folder") {
                          let panel = NSOpenPanel()
@@ -1286,7 +1291,10 @@ enum GeneralPreferences {
                        control: .picker(id: "File access",
                                         titles: tiers.map(\.displayName),
                                         selected: { tiers.firstIndex(of: localPrefs.fileAccess) ?? 0 },
-                                        pick: { localPrefs.fileAccess = tiers[$0] })),
+                                        pick: {
+                                          localPrefs.fileAccess = tiers[$0]
+                                          built?.reload()
+                                        })),
           Settings.Row(title: "Ask before local agent tools",
                        subtitle: "Confirm tool calls from local agents before they run.",
                        control: .toggle(id: "Ask before local agent tools", disabled: false, disabledValue: false,
@@ -1301,6 +1309,7 @@ enum GeneralPreferences {
                        subtitle: "Clear tools you chose Always allow for.",
                        control: .button(title: "Reset", prominent: false, id: "local-agents-reset-tools") {
                          localPrefs.resetAlwaysAllowedTools()
+                         built?.reload()
                        }),
         ])
       }

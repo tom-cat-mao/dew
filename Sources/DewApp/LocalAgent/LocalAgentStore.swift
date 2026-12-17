@@ -14,6 +14,8 @@ final class LocalAgentStore {
   private var observers: [UUID: (threadID: UUID?, handler: @MainActor () -> Void)] = [:]
   private var flushTasks: [UUID: Task<Void, Never>] = [:]
   private var lastUserPrompt: [UUID: (text: String, attachments: [LocalAgentAttachment])] = [:]
+  private var readOnlyThreads: Set<UUID> = []
+  private var leftObserverKey: String?
 
   /// Active thread shown in the right-hand Ask Dew panel.
   var activePanelThreadID: UUID? {
@@ -34,6 +36,13 @@ final class LocalAgentStore {
     if let persisted = services?.localAgents?.preferences.alwaysAllowedTools {
       for (agentKey, tools) in persisted {
         self.alwaysAllowedTools[agentKey] = Set(tools)
+      }
+    }
+    if let library = services?.library {
+      let key = "localAgentStore.\(UUID().uuidString)"
+      leftObserverKey = key
+      library.agentThreadsLeftObservers[key] = { [weak self] ids in
+        self?.threadsLeft(ids)
       }
     }
   }
@@ -73,19 +82,27 @@ final class LocalAgentStore {
   // MARK: - Thread Lifecycle
 
   func isLocalThread(_ thread: AgentThread) -> Bool {
-    if thread.kind == .local { return true }
-    if transcripts[thread.id] != nil { return true }
-    if LocalAgentTranscript.decode(thread.transcript) != nil { return true }
-    return false
+    thread.kind == .local
+  }
+
+  private func isLocalThreadID(_ threadID: UUID) -> Bool {
+    services?.library.agentThread(threadID)?.kind == .local
   }
 
   func transcript(for threadID: UUID) -> LocalAgentTranscript {
     if let cached = transcripts[threadID] { return cached }
-    if let thread = services?.library.agentThread(threadID),
-       let decoded = LocalAgentTranscript.decode(thread.transcript) {
+    guard let thread = services?.library.agentThread(threadID), thread.kind == .local else {
+      return LocalAgentTranscript()
+    }
+    if let decoded = LocalAgentTranscript.decode(thread.transcript) {
+      readOnlyThreads.remove(threadID)
       let settled = expirePendingApprovalsIfNeeded(decoded, thread: thread)
       transcripts[threadID] = settled
       return settled
+    }
+    if let raw = thread.transcript, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      // Corrupt or newer transcript: keep the original bytes read-only; never persist over it.
+      readOnlyThreads.insert(threadID)
     }
     let fresh = LocalAgentTranscript()
     transcripts[threadID] = fresh
@@ -121,7 +138,7 @@ final class LocalAgentStore {
       modelID: prefs?.model(for: resolvedAgent.inAppKind),
       thinking: LocalAgentThinkingLevel.from(inApp: prefs?.thinking),
       workingFolderPath: defaultFolder,
-      fileAccess: prefs?.fileAccess.uiFileAccess ?? .noSandbox
+      fileAccess: prefs?.fileAccess.uiFileAccess ?? .workspace
     )
     let initialTranscript = LocalAgentTranscript(meta: meta, items: [])
     transcripts[id] = initialTranscript
@@ -176,6 +193,7 @@ final class LocalAgentStore {
   // MARK: - Metadata / Picker Updates
 
   func updateDraftAgent(_ agent: LocalAgentKind, for threadID: UUID) {
+    guard isLocalThreadID(threadID), !readOnlyThreads.contains(threadID) else { return }
     var current = transcript(for: threadID)
     guard !current.hasUserTurns, !isRunning(threadID) else { return }
     current.meta.agent = agent
@@ -192,7 +210,7 @@ final class LocalAgentStore {
   }
 
   func updateModel(_ modelID: String?, for threadID: UUID) {
-    guard !isRunning(threadID) else { return }
+    guard isLocalThreadID(threadID), !readOnlyThreads.contains(threadID), !isRunning(threadID) else { return }
     var current = transcript(for: threadID)
     current.meta.modelID = modelID
     transcripts[threadID] = current
@@ -202,7 +220,7 @@ final class LocalAgentStore {
   }
 
   func updateThinking(_ thinking: LocalAgentThinkingLevel, for threadID: UUID) {
-    guard !isRunning(threadID) else { return }
+    guard isLocalThreadID(threadID), !readOnlyThreads.contains(threadID), !isRunning(threadID) else { return }
     var current = transcript(for: threadID)
     current.meta.thinking = thinking
     transcripts[threadID] = current
@@ -212,6 +230,7 @@ final class LocalAgentStore {
   }
 
   func updateWorkingFolder(_ url: URL, for threadID: UUID) {
+    guard isLocalThreadID(threadID), !readOnlyThreads.contains(threadID) else { return }
     var current = transcript(for: threadID)
     guard !current.hasUserTurns, !isRunning(threadID) else { return }
     current.meta.workingFolderPath = url.path
@@ -224,6 +243,7 @@ final class LocalAgentStore {
   }
 
   func updateFileAccess(_ access: LocalAgentFileAccess, for threadID: UUID) {
+    guard isLocalThreadID(threadID), !readOnlyThreads.contains(threadID) else { return }
     var current = transcript(for: threadID)
     guard !current.hasUserTurns, !isRunning(threadID) else { return }
     current.meta.fileAccess = access
@@ -240,6 +260,10 @@ final class LocalAgentStore {
   func send(threadID: UUID, text: String, attachments: [LocalAgentAttachment] = []) {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+    guard isLocalThreadID(threadID) else { return }
+    if let enabled = services?.localAgents?.preferences.isEnabled, !enabled { return }
+    _ = transcript(for: threadID)
+    guard !readOnlyThreads.contains(threadID) else { return }
 
     // Interrupt any active run cleanly before starting the new turn.
     if activeRuns[threadID] != nil {
@@ -324,8 +348,10 @@ final class LocalAgentStore {
   }
 
   func resolveApproval(threadID: UUID, requestID: UUID, decision: LocalAgentApprovalDecision) {
+    guard isLocalThreadID(threadID) else { return }
     var current = transcript(for: threadID)
     var resolvedToolName: String?
+    var resolvedIdentity: String?
     var agentName = current.meta.agent.rawValue
     for itemIndex in current.items.indices {
       guard case .assistant(let id, let agent, var segments, let status, let createdAt) = current.items[itemIndex] else { continue }
@@ -334,21 +360,26 @@ final class LocalAgentStore {
         if case .approval(let sid, let req, nil, false) = segments[segIndex], req.id == requestID {
           segments[segIndex] = .approval(id: sid, request: req, decision: decision, expired: false)
           resolvedToolName = req.toolName
+          resolvedIdentity = req.actionIdentity
         }
       }
       current.items[itemIndex] = .assistant(id: id, agent: agent, segments: segments, status: status, createdAt: createdAt)
     }
     transcripts[threadID] = current
 
-    if let tool = resolvedToolName {
+    if let identity = resolvedIdentity, !identity.isEmpty {
       if decision == .allowForChat {
-        chatAllowedTools[threadID, default: []].insert(tool)
+        chatAllowedTools[threadID, default: []].insert(identity)
       } else if decision == .allowAlways {
-        alwaysAllowedTools[agentName, default: []].insert(tool)
+        alwaysAllowedTools[agentName, default: []].insert(identity)
         if let kind = InAppAgentKind(rawValue: agentName) {
-          services?.localAgents?.preferences.allowToolAlways(tool, for: kind)
+          services?.localAgents?.preferences.allowToolAlways(identity, for: kind)
         }
       }
+    }
+    if decision == .allowAlways || decision == .allowForChat {
+      // Keep the UI's local cache aligned with what was just persisted.
+      _ = resolvedToolName
     }
 
     services?.library.updateAgentThread(threadID) { thread in
@@ -384,7 +415,23 @@ final class LocalAgentStore {
     chatAllowedTools[threadID] = nil
     lastUserPrompt[threadID] = nil
     transcripts[threadID] = nil
+    readOnlyThreads.remove(threadID)
     runtime.disposeThread(threadID)
+  }
+
+  private func threadsLeft(_ ids: [UUID]) {
+    for id in ids {
+      let hadLocalState = transcripts[id] != nil || activeRuns[id] != nil || chatAllowedTools[id] != nil
+        || lastUserPrompt[id] != nil || flushTasks[id] != nil || readOnlyThreads.contains(id)
+      flushTasks[id]?.cancel()
+      flushTasks[id] = nil
+      activeRuns[id] = nil
+      chatAllowedTools[id] = nil
+      lastUserPrompt[id] = nil
+      transcripts[id] = nil
+      readOnlyThreads.remove(id)
+      if hadLocalState { runtime.disposeThread(id) }
+    }
   }
 
   // MARK: - Event Handling
@@ -454,11 +501,17 @@ final class LocalAgentStore {
       notifyObservers(threadID: threadID)
 
     case .approvalRequested(let req):
-      guard activeRuns[threadID] == req.runID else { return }
+      guard activeRuns[threadID] == req.runID, isLocalThreadID(threadID) else { return }
       let uiAgent = transcript(for: threadID).meta.agent
       let agentKey = uiAgent.rawValue
-      let isPersistedAlways = services?.localAgents?.preferences.isToolAlwaysAllowed(req.toolName, for: uiAgent.inAppKind) == true
-      if alwaysAllowedTools[agentKey]?.contains(req.toolName) == true || isPersistedAlways {
+      let identity = req.actionIdentity?.isEmpty == false ? req.actionIdentity : nil
+      let isAlways = identity.map { id -> Bool in
+        if let preferences = services?.localAgents?.preferences {
+          return preferences.isToolAlwaysAllowed(id, for: uiAgent.inAppKind)
+        }
+        return alwaysAllowedTools[agentKey]?.contains(id) == true
+      } ?? false
+      if let identity, isAlways {
         mutateAssistantItem(threadID: threadID, itemID: assistantItemID) { segments, _ in
           segments.append(.approval(id: UUID(), request: req, decision: .allowAlways, expired: false))
         }
@@ -467,7 +520,7 @@ final class LocalAgentStore {
         notifyObservers(threadID: threadID)
         return
       }
-      if chatAllowedTools[threadID]?.contains(req.toolName) == true {
+      if let identity, chatAllowedTools[threadID]?.contains(identity) == true {
         mutateAssistantItem(threadID: threadID, itemID: assistantItemID) { segments, _ in
           segments.append(.approval(id: UUID(), request: req, decision: .allowForChat, expired: false))
         }
@@ -611,6 +664,7 @@ final class LocalAgentStore {
     flushTasks[threadID]?.cancel()
     flushTasks[threadID] = nil
     guard !runtime.ownsTranscriptPersistence else { return }
+    guard !readOnlyThreads.contains(threadID), isLocalThreadID(threadID) else { return }
     guard let current = transcripts[threadID], let encoded = current.encoded() else { return }
     services?.library.updateAgentThread(threadID) { thread in
       thread.transcript = encoded

@@ -43,6 +43,9 @@ final class LocalAgentService {
     var pendingApprovals: [LocalApprovalRequest] = []
     var pendingRequestIDs: [String: UUID] = [:]
     var currentTurnID: UUID?
+    var queuedTurns: [(turnID: UUID, prompt: LocalAgentPrompt, behavior: LocalAgentSendBehavior)] = []
+    var sendTask: Task<Void, Never>?
+    var sendToken: UUID?
     var notice: String?
     var dshProcessKey: String?
     var eventTask: Task<Void, Never>?
@@ -50,6 +53,7 @@ final class LocalAgentService {
     var idleTask: Task<Void, Never>?
     var lastFlush = Date.distantPast
     var stopping = false
+    var restartRequired = false
     var processKey: String?
     let queue: LocalAgentEventQueue
 
@@ -80,9 +84,11 @@ final class LocalAgentService {
   let mcpBridge: LocalAgentMCPBridge
 
   private var runs: [UUID: ActiveRun] = [:]
+  private var preparing: [UUID: Task<ActiveRun, Error>] = [:]
   private var runKeys: [String: UUID] = [:]
   private var dshProcesses: [String: DshAcpProcess] = [:]
   private var knownSessionFiles: [UUID: String] = [:]
+  private var localThreadIDs: Set<UUID> = []
   private var loginEnvironment: [String: String]?
   private var didRecover = false
 
@@ -120,6 +126,9 @@ final class LocalAgentService {
         self?.isThreadLive(id) ?? false
       }
     }
+    if let library = commands.delegate?.appState?.library {
+      localThreadIDs = Set(library.agentThreads.filter { $0.kind == .local }.map(\.id))
+    }
   }
 
   // MARK: Public API for the chat UI
@@ -135,34 +144,62 @@ final class LocalAgentService {
                        fileAccess: LocalAgentPermissionTier? = nil, model: String? = nil,
                        modelSpecified: Bool = false, thinking: String? = nil, thinkingSpecified: Bool = false) {
     guard let library = library, let thread = library.agentThread(threadID), thread.kind == .local else { return }
+    localThreadIDs.insert(threadID)
     if let active = runs[threadID] {
-      if let agent { active.transcript.meta.agent = agent }
-      if let cwd { active.transcript.meta.cwd = cwd }
-      if let fileAccess { active.transcript.meta.fileAccess = fileAccess }
-      if modelSpecified { active.transcript.meta.model = model }
-      if thinkingSpecified { active.transcript.meta.thinking = thinking }
+      applyConfiguration(agent: agent, cwd: cwd, fileAccess: fileAccess, model: model,
+                         modelSpecified: modelSpecified, thinking: thinking, thinkingSpecified: thinkingSpecified,
+                         to: &active.transcript)
+      if agent != nil || cwd != nil || fileAccess != nil || modelSpecified || thinkingSpecified {
+        active.restartRequired = true
+      }
       flush(active, immediate: false)
       return
     }
     let loaded = LocalAgentTranscriptStore.load(thread: thread, backupDirectory: backupDirectory)
+    if loaded.readOnly { return }
     var transcript: LocalChatTranscript
     if let existing = loaded.transcript {
       transcript = existing
     } else {
-      if let raw = thread.transcript, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, loaded.backupURL == nil {
+      if let raw = thread.transcript, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return
       }
       let resolvedAgent = agent ?? InAppAgentKind(rawValue: thread.agentName.lowercased()) ?? preferences.defaultAgent
       transcript = LocalChatTranscript(meta: .init(agent: resolvedAgent,
+                                                   model: modelSpecified ? model : preferences.model(for: resolvedAgent),
+                                                   thinking: thinkingSpecified ? thinking : preferences.thinking,
                                                    cwd: cwd ?? workingDirectory(for: resolvedAgent).path,
                                                    fileAccess: fileAccess ?? preferences.fileAccess))
     }
-    if let agent { transcript.meta.agent = agent }
-    if let cwd { transcript.meta.cwd = cwd }
-    if let fileAccess { transcript.meta.fileAccess = fileAccess }
-    if modelSpecified { transcript.meta.model = model }
-    if thinkingSpecified { transcript.meta.thinking = thinking }
+    applyConfiguration(agent: agent, cwd: cwd, fileAccess: fileAccess, model: model,
+                       modelSpecified: modelSpecified, thinking: thinking, thinkingSpecified: thinkingSpecified,
+                       to: &transcript)
     _ = LocalAgentTranscriptStore.save(&transcript, threadID: threadID, library: library, touchActivity: false)
+  }
+
+  private func applyConfiguration(agent: InAppAgentKind?, cwd: String?, fileAccess: LocalAgentPermissionTier?,
+                                  model: String?, modelSpecified: Bool, thinking: String?,
+                                  thinkingSpecified: Bool, to transcript: inout LocalChatTranscript) {
+    if let agent {
+      if transcript.meta.agent != agent, transcript.meta.session?.agent != agent { transcript.meta.session = nil }
+      transcript.meta.agent = agent
+    }
+    if let cwd {
+      transcript.meta.cwd = cwd
+      if var session = transcript.meta.session { session.cwd = cwd; transcript.meta.session = session }
+    }
+    if let fileAccess {
+      transcript.meta.fileAccess = fileAccess
+      if var session = transcript.meta.session { session.permissionTier = fileAccess; transcript.meta.session = session }
+    }
+    if modelSpecified {
+      transcript.meta.model = model
+      if var session = transcript.meta.session { session.model = model; transcript.meta.session = session }
+    }
+    if thinkingSpecified {
+      transcript.meta.thinking = thinking
+      if var session = transcript.meta.session { session.thinking = thinking; transcript.meta.session = session }
+    }
   }
 
   /// Creates a local chat thread in the Agents hub (no UI is built here; the coordinator's hub rows/pages render it).
@@ -174,6 +211,7 @@ final class LocalAgentService {
     let thread = AgentThread(kind: .local, agentName: agent.displayName, title: title,
                              sourceWorkspaceID: workspace?.id, sourceProfileID: workspace?.profileID,
                              surface: surface, sourceIsPrivate: workspace?.isPrivate)
+    localThreadIDs.insert(thread.id)
     if app.actions.openAgentThread(thread) != nil {
       return app.library.agentThread(thread.id) ?? thread
     }
@@ -191,35 +229,77 @@ final class LocalAgentService {
     guard thread.kind == .local else { throw LocalAgentServiceError.notLocalThread }
     guard thread.archivedAt == nil else { throw LocalAgentServiceError.missingThread }
     let active = try await prepareActiveRun(thread: thread)
-    guard let runtime = active.runtime else { throw LocalAgentServiceError.noProcess }
+    guard active.runtime != nil else { throw LocalAgentServiceError.noProcess }
     if let key = active.processKey { AgentPresence.shared.resume(AgentCallerKey.agent(key)) }
     let question = LocalChatTranscript.Question(text: text, attachments: attachments, page: page, createdAt: Date())
     let turnID = UUID()
     active.transcript.beginTurn(id: turnID, question: question)
+    let prompt = LocalAgentPrompt(text: text, images: images, turnID: turnID)
+    active.idleTask?.cancel(); active.idleTask = nil
+    if active.currentTurnID == nil, active.sendTask == nil {
+      startTurn(active, threadID: threadID, turnID: turnID, prompt: prompt, behavior: behavior)
+    } else {
+      active.queuedTurns.append((turnID: turnID, prompt: prompt, behavior: behavior))
+      flush(active, immediate: true)
+    }
+    return turnID
+  }
+
+  private func startTurn(_ active: ActiveRun, threadID: UUID, turnID: UUID,
+                         prompt: LocalAgentPrompt, behavior: LocalAgentSendBehavior) {
     active.currentTurnID = turnID
     active.state = .running
+    guard let runtime = active.runtime else {
+      promptFailed(LocalAgentServiceError.noProcess, threadID: threadID, turnID: turnID)
+      return
+    }
     active.idleTask?.cancel(); active.idleTask = nil
     flush(active, immediate: true)
-    let prompt = LocalAgentPrompt(text: text, images: images, turnID: turnID)
-    Task { @MainActor [weak self] in
+    let token = UUID()
+    active.sendToken = token
+    active.sendTask = Task { @MainActor [weak self, weak active] in
       do {
         try await runtime.send(prompt, behavior: behavior)
       } catch {
         self?.promptFailed(error, threadID: threadID, turnID: turnID)
       }
+      guard let self, let active, active.sendToken == token else { return }
+      active.sendToken = nil
+      active.sendTask = nil
+      self.startNextQueuedTurn(active, threadID: threadID)
     }
-    return turnID
+  }
+
+  private func startNextQueuedTurn(_ active: ActiveRun, threadID: UUID) {
+    guard !active.stopping, active.currentTurnID == nil, active.sendTask == nil,
+          !active.queuedTurns.isEmpty else { return }
+    let next = active.queuedTurns.removeFirst()
+    startTurn(active, threadID: threadID, turnID: next.turnID, prompt: next.prompt, behavior: next.behavior)
+  }
+
+  private func cancelQueuedTurns(_ active: ActiveRun, reason: LocalTurnStopReason = .canceled) {
+    guard !active.queuedTurns.isEmpty else { return }
+    let queued = active.queuedTurns
+    active.queuedTurns.removeAll()
+    for item in queued {
+      let event = LocalAgentEvent.turnFinished(turnID: item.turnID, stopReason: reason, error: nil)
+      active.transcript.apply(event)
+      onEvent?(active.threadID, event)
+    }
+    flush(active, immediate: true)
   }
 
   /// Answers a tool/permission approval request emitted by the runtime.
   func respondToApproval(threadID: UUID, requestID: String, decision: LocalApprovalDecision) async {
-    guard let active = runs[threadID], let runtime = active.runtime else { return }
+    guard let active = runs[threadID], let runtime = active.runtime,
+          active.pendingApprovals.contains(where: { $0.id == requestID }) else { return }
     await runtime.respondToApproval(requestID: requestID, decision: decision)
   }
 
   /// Interrupts the current turn without ending the chat run (Stop button).
   func cancel(threadID: UUID) async {
     guard let active = runs[threadID], let runtime = active.runtime else { return }
+    cancelQueuedTurns(active)
     if let key = active.processKey { AgentPresence.shared.stop(AgentCallerKey.agent(key)) }
     permissions.threadsEnded([threadID])
     await runtime.cancel()
@@ -251,6 +331,7 @@ final class LocalAgentService {
     guard !didRecover, let library = library else { return }
     didRecover = true
     for thread in library.agentThreads where thread.kind == .local {
+      localThreadIDs.insert(thread.id)
       switch LocalChatTranscript.decodeResult(thread.transcript) {
       case .decoded(var transcript):
         if transcript.markInterrupted() {
@@ -276,8 +357,8 @@ final class LocalAgentService {
 
   func snapshot(for threadID: UUID) -> LocalAgentRunSnapshot? {
     if let active = runs[threadID] { return active.snapshot }
-    guard let thread = library?.agentThread(threadID), let transcript = LocalAgentTranscriptStore.load(
-      thread: thread, backupDirectory: backupDirectory).transcript else { return nil }
+    guard let thread = library?.agentThread(threadID), thread.kind == .local,
+          let transcript = LocalAgentTranscriptStore.load(thread: thread, backupDirectory: backupDirectory).transcript else { return nil }
     let agent = transcript.meta.agent
     let run = InAppAgentRun(runID: thread.id, chatID: thread.id, title: thread.title ?? "", agent: agent,
                             workspaceID: thread.sourceWorkspaceID, threadID: thread.id, session: transcript.meta.session)
@@ -286,7 +367,7 @@ final class LocalAgentService {
 
   func transcript(for threadID: UUID) -> LocalChatTranscript? {
     if let active = runs[threadID] { return active.transcript }
-    guard let thread = library?.agentThread(threadID) else { return nil }
+    guard let thread = library?.agentThread(threadID), thread.kind == .local else { return nil }
     return LocalAgentTranscriptStore.load(thread: thread, backupDirectory: backupDirectory).transcript
   }
 
@@ -310,34 +391,66 @@ final class LocalAgentService {
   private var app: AppState? { commands.delegate?.appState }
 
   private func prepareActiveRun(thread inputThread: AgentThread) async throws -> ActiveRun {
-    if let active = runs[inputThread.id], active.runtime != nil, active.endpoint != nil,
-       active.state != .suspended, active.state != .failed, active.state != .canceled, !active.stopping {
-      return active
+    let id = inputThread.id
+    if let task = preparing[id] {
+      _ = try await task.value
+      if let active = runs[id], usable(active) { return active }
+      guard let fresh = library?.agentThread(id) else { throw LocalAgentServiceError.missingThread }
+      return try await prepareActiveRun(thread: fresh)
     }
+    if let active = runs[id], usable(active) { return active }
+    let task = Task { @MainActor [weak self] in
+      guard let self else { throw LocalAgentServiceError.missingThread }
+      return try await self.buildAndStart(thread: inputThread)
+    }
+    preparing[id] = task
+    do {
+      let active = try await task.value
+      preparing.removeValue(forKey: id)
+      return active
+    } catch {
+      preparing.removeValue(forKey: id)
+      throw error
+    }
+  }
+
+  private func usable(_ active: ActiveRun) -> Bool {
+    active.runtime != nil && active.endpoint != nil && !active.stopping && !active.restartRequired
+      && active.state != .suspended && active.state != .failed && active.state != .canceled
+  }
+
+  private func buildAndStart(thread inputThread: AgentThread) async throws -> ActiveRun {
     var thread = inputThread
+    localThreadIDs.insert(thread.id)
     if runs[thread.id] != nil {
       await closeRun(threadID: thread.id, suspend: false, delete: false)
       guard let fresh = library?.agentThread(thread.id) else { throw LocalAgentServiceError.missingThread }
       thread = fresh
     }
     let loaded = LocalAgentTranscriptStore.load(thread: thread, backupDirectory: backupDirectory)
+    if loaded.readOnly { throw LocalAgentServiceError.transcriptUnreadable }
     var transcript: LocalChatTranscript
+    let hasExistingTranscript: Bool
     if let existing = loaded.transcript {
       transcript = existing
+      hasExistingTranscript = true
     } else {
-      if let raw = thread.transcript, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, loaded.backupURL == nil {
-        // Never overwrite an unreadable/newer transcript when it couldn't be backed up safely.
+      if let raw = thread.transcript, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // Never overwrite an unreadable/newer transcript, with or without a backup.
         throw LocalAgentServiceError.transcriptUnreadable
       }
       let agent = InAppAgentKind(rawValue: thread.agentName.lowercased()) ?? preferences.defaultAgent
-      transcript = LocalChatTranscript(meta: .init(agent: agent, cwd: workingDirectory(for: agent).path,
+      transcript = LocalChatTranscript(meta: .init(agent: agent, model: preferences.model(for: agent),
+                                                   thinking: preferences.thinking,
+                                                   cwd: workingDirectory(for: agent).path,
                                                    fileAccess: preferences.fileAccess))
+      hasExistingTranscript = false
     }
     let agent = transcript.meta.agent
     guard agent == .pi || agent == .dsh else { throw LocalAgentServiceError.notLocalThread }
     let session = transcript.meta.session
     let cwd: URL
-    if let saved = session?.cwd ?? transcript.meta.cwd, !saved.isEmpty {
+    if let saved = transcript.meta.cwd ?? session?.cwd, !saved.isEmpty {
       cwd = URL(fileURLWithPath: saved).standardizedFileURL
       try? FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     } else {
@@ -360,8 +473,10 @@ final class LocalAgentService {
       throw error
     }
     let env = await loginEnvironmentValue()
-    let model = transcript.meta.model ?? session?.model ?? preferences.model(for: agent)
-    let thinking = transcript.meta.thinking ?? session?.thinking ?? preferences.thinking
+    let model = transcript.meta.model ?? session?.model
+      ?? (hasExistingTranscript ? nil : preferences.model(for: agent))
+    let thinking = transcript.meta.thinking ?? session?.thinking
+      ?? (hasExistingTranscript ? nil : preferences.thinking)
     let permissionTier = transcript.meta.fileAccess ?? session?.permissionTier ?? preferences.fileAccess
     let configuration = LocalAgentRuntimeConfiguration(
       agent: agent, runID: thread.id, cwd: cwd, model: model, thinking: thinking,
@@ -432,8 +547,6 @@ final class LocalAgentService {
     } catch {
       endpoint.close()
       active.endpoint = nil
-      active.eventTask?.cancel()
-      active.eventTask = nil
       await closeRun(threadID: thread.id, suspend: false, delete: false)
       throw error
     }
@@ -464,18 +577,14 @@ final class LocalAgentService {
     guard resolver.resolveDsh(overridePath: configuration.dshExecutableOverride) != nil else {
       throw LocalAgentRuntimeError.executableNotFound("dsh")
     }
-    let dshHome = LocalAgentEnvironment.resolvedDshHome(login: configuration.loginEnvironment,
-                                                        overridePath: configuration.dshHomeOverride, env: baseEnv)
-    let key = [
-      configuration.permissionTier.rawValue,
-      dshHome.path,
-      configuration.dshDataDirectory?.path ?? "",
-      configuration.dshExecutableOverride ?? "",
-      configuration.dshHomeOverride ?? "",
-    ].joined(separator: "|")
+    // The shared process pins sandbox, approval, model, thinking and cwd in its overlay and launch directory:
+    // only chats with the same effective settings may share it (workspace-write never shares another cwd).
+    let key = DshAcpRuntime.stableKey(for: configuration)
     if let existing = dshProcesses[key] {
       let pid = await existing.processID
       if pid > 0 { return (existing, key) }
+      await existing.stop()
+      dshProcesses.removeValue(forKey: key)
     }
     let processConfig = DshAcpRuntime.processConfiguration(for: configuration)
     let process = DshAcpProcess(configuration: processConfig)
@@ -500,15 +609,15 @@ final class LocalAgentService {
     case .turnStarted(let turnID):
       active.currentTurnID = turnID
       active.state = .running
-      active.transcript.apply(event)
+      active.transcript.apply(event, turnID: turnID)
     case .textDelta, .reasoningDelta:
-      active.transcript.apply(event)
+      active.transcript.apply(event, turnID: active.currentTurnID)
       immediate = false
     case .toolStarted, .toolUpdated, .toolFinished, .usage:
-      active.transcript.apply(event)
+      active.transcript.apply(event, turnID: active.currentTurnID)
       immediate = !(event.isToolUpdate)
     case .approvalRequested(let request):
-      active.transcript.applyApprovalRequest(request)
+      active.transcript.applyApprovalRequest(request, turnID: active.currentTurnID)
       if !active.pendingApprovals.contains(where: { $0.id == request.id }) {
         active.pendingApprovals.append(request)
         active.pendingRequestIDs[request.id] = UUID()
@@ -522,7 +631,7 @@ final class LocalAgentService {
         active.state = active.pendingApprovals.isEmpty ? .running : .waitingForApproval
       }
     case .error(let error):
-      active.transcript.apply(.error(error))
+      active.transcript.apply(.error(error), turnID: active.currentTurnID)
     case .notice(let text):
       active.notice = text
       immediate = false
@@ -534,7 +643,11 @@ final class LocalAgentService {
         active.state = .idle
         active.pendingApprovals.removeAll()
         active.pendingRequestIDs.removeAll()
-        scheduleIdle(active)
+        if active.queuedTurns.isEmpty {
+          scheduleIdle(active)
+        } else {
+          startNextQueuedTurn(active, threadID: threadID)
+        }
       }
       immediate = true
     case .sessionChanged(let session):
@@ -551,6 +664,7 @@ final class LocalAgentService {
     case .processExited:
       active.transcript.apply(event)
       active.state = .failed
+      cancelQueuedTurns(active)
       active.endpoint?.close()
       active.endpoint = nil
       active.pendingApprovals.removeAll()
@@ -587,7 +701,7 @@ final class LocalAgentService {
   }
 
   private func scheduleFlush(_ active: ActiveRun) {
-    guard active.flushTask == nil else { return }
+    guard !active.stopping, active.flushTask == nil else { return }
     let threadID = active.threadID
     active.flushTask = Task { @MainActor [weak self] in
       try? await Task.sleep(for: .seconds(1.5))
@@ -612,9 +726,17 @@ final class LocalAgentService {
 
   private func closeRun(threadID: UUID, suspend: Bool, delete: Bool) async {
     guard let active = runs[threadID] else {
-      if delete, let thread = library?.agentThread(threadID), thread.kind == .local {
-        LocalAgentRunWorkspace.removePiSessionFile(thread.sessionID, sessionRoot: piSessionDirectory)
-        LocalAgentRunWorkspace.removeDshSessionData(thread.sessionID, dataDirectory: dshDataDirectory)
+      var sessionID = knownSessionFiles.removeValue(forKey: threadID) ?? library?.agentThread(threadID)?.sessionID
+      if sessionID == nil, delete {
+        sessionID = nil
+      }
+      if delete {
+        if let sessionID {
+          LocalAgentRunWorkspace.removePiSessionFile(sessionID, sessionRoot: piSessionDirectory)
+          LocalAgentRunWorkspace.removeDshSessionData(sessionID, dataDirectory: dshDataDirectory)
+        }
+        AgentGrantStore.current?.remove(run: threadID.uuidString)
+        AgentGrantStore.current?.prune()
       }
       return
     }
@@ -623,6 +745,9 @@ final class LocalAgentService {
     active.flushTask = nil
     active.idleTask?.cancel()
     active.idleTask = nil
+    active.sendToken = nil
+    active.sendTask?.cancel()
+    active.sendTask = nil
     if let key = active.processKey {
       let callerKey = AgentCallerKey.agent(key)
       // Cancels in-flight page commands and withdraws open page questions without triggering our own stop observer
@@ -637,9 +762,7 @@ final class LocalAgentService {
     } else {
       await active.runtime?.stop()
     }
-    active.queue.close()
-    active.eventTask?.cancel()
-    active.eventTask = nil
+    await drainEvents(active, threadID: threadID)
     finalizeForClose(active, suspend: suspend)
     active.endpoint?.close()
     active.endpoint = nil
@@ -647,11 +770,18 @@ final class LocalAgentService {
     active.workspace?.cleanup()
     active.workspace = nil
     permissions.threadsEnded([threadID])
-    let session = active.run.session
+    let session = active.transcript.meta.session ?? active.run.session
+    let thread = library?.agentThread(threadID)
     if delete {
-      LocalAgentRunWorkspace.removePiSessionFile(session?.piSessionFile ?? session?.identifier, sessionRoot: piSessionDirectory)
-      LocalAgentRunWorkspace.removeDshSessionData(session?.dshSessionID ?? session?.identifier, dataDirectory: dshDataDirectory)
+      LocalAgentRunWorkspace.removePiSessionFile(session?.piSessionFile ?? session?.identifier,
+                                               sessionRoot: piSessionDirectory)
+      LocalAgentRunWorkspace.removeDshSessionData(session?.dshSessionID ?? session?.identifier,
+                                                 dataDirectory: dshDataDirectory)
       knownSessionFiles.removeValue(forKey: threadID)
+    }
+    if delete || thread == nil || thread?.archivedAt != nil {
+      AgentGrantStore.current?.remove(run: threadID.uuidString)
+      AgentGrantStore.current?.prune()
     }
     // Keep the final transcript and recovery handle in the thread record before removing the live run.
     active.state = suspend ? .suspended : .idle
@@ -674,16 +804,35 @@ final class LocalAgentService {
     }
   }
 
+  /// Closes the queue and lets the event task apply every buffered event before finalizing a run.
+  private func drainEvents(_ active: ActiveRun, threadID: UUID) async {
+    active.queue.close()
+    if let task = active.eventTask {
+      await task.value
+      active.eventTask = nil
+    }
+    for event in active.queue.drain() {
+      receive(event, threadID: threadID)
+    }
+  }
+
   private func finalizeForClose(_ active: ActiveRun, suspend: Bool) {
     for request in active.pendingApprovals {
       active.transcript.applyApprovalResolution(requestID: request.id, decision: .cancel)
     }
     active.pendingApprovals.removeAll()
     active.pendingRequestIDs.removeAll()
+    let reason: LocalTurnStopReason = suspend ? .interrupted : .canceled
+    for item in active.queuedTurns {
+      active.transcript.apply(.turnFinished(turnID: item.turnID, stopReason: reason, error: nil))
+    }
+    active.queuedTurns.removeAll()
     if let turnID = active.currentTurnID {
-      active.transcript.apply(.turnFinished(turnID: turnID, stopReason: suspend ? .interrupted : .canceled, error: nil))
+      active.transcript.apply(.turnFinished(turnID: turnID, stopReason: reason, error: nil))
     }
     active.currentTurnID = nil
+    active.sendToken = nil
+    active.sendTask = nil
   }
 
   // MARK: Presence, thread lifecycle and app teardown
@@ -700,22 +849,31 @@ final class LocalAgentService {
 
   private func threadsStopping(_ ids: [UUID]) {
     for id in ids {
+      guard localThreadIDs.contains(id) || library?.agentThread(id)?.kind == .local else { continue }
+      localThreadIDs.insert(id)
       if let sessionID = runs[id]?.run.session?.identifier ?? library?.agentThread(id)?.sessionID {
         knownSessionFiles[id] = sessionID
       }
       if runs[id] != nil {
         Task { @MainActor [weak self] in await self?.stop(threadID: id, delete: false) }
+      } else {
+        AgentGrantStore.current?.prune()
       }
     }
   }
 
   private func threadsLeft(_ ids: [UUID]) {
     for id in ids {
+      let wasLocal = localThreadIDs.contains(id) || runs[id] != nil
+      guard wasLocal else { continue }
       let deleted = library?.agentThread(id) == nil
       if deleted {
         let sessionID = runs[id]?.run.session?.identifier ?? knownSessionFiles.removeValue(forKey: id)
         LocalAgentRunWorkspace.removePiSessionFile(sessionID, sessionRoot: piSessionDirectory)
         LocalAgentRunWorkspace.removeDshSessionData(sessionID, dataDirectory: dshDataDirectory)
+        AgentGrantStore.current?.remove(run: id.uuidString)
+        AgentGrantStore.current?.prune()
+        localThreadIDs.remove(id)
       }
       if runs[id] != nil || deleted {
         Task { @MainActor [weak self] in await self?.stop(threadID: id, delete: deleted) }
@@ -727,13 +885,18 @@ final class LocalAgentService {
   /// spawned runtime process group so no orphan pi/dsh/dew child survives.
   func shutdown() {
     var stopped = Set<UUID>()
+    preparing.values.forEach { $0.cancel() }
+    preparing.removeAll()
     for (threadID, active) in runs {
       active.stopping = true
       active.flushTask?.cancel(); active.flushTask = nil
       active.idleTask?.cancel(); active.idleTask = nil
-      finalizeForClose(active, suspend: true)
+      active.sendToken = nil
+      active.sendTask?.cancel(); active.sendTask = nil
       active.queue.close()
       active.eventTask?.cancel(); active.eventTask = nil
+      for event in active.queue.drain() { receive(event, threadID: threadID) }
+      finalizeForClose(active, suspend: true)
       active.endpoint?.close()
       active.endpoint = nil
       active.runtime = nil
@@ -759,6 +922,7 @@ final class LocalAgentService {
     runs.removeAll()
     runKeys.removeAll()
     knownSessionFiles.removeAll()
+    localThreadIDs.removeAll()
     dshProcesses.removeAll()
     LocalAgentProcessRegistry.shared.terminateAll(grace: 1.0)
     AgentPresence.shared.stopObservers.removeValue(forKey: permissionsKey)

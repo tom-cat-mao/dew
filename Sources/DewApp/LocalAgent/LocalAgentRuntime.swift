@@ -135,11 +135,14 @@ struct LocalAgentApprovalRequest: Identifiable, Codable, Equatable, Sendable {
   var detail: String
   var lines: [String]
   var toolName: String
+  /// Exact tool + canonical arguments identity; always/chat allow keys use this, never just the tool name.
+  var actionIdentity: String?
   var allowsChatScope: Bool
   var allowsAlwaysScope: Bool
 
   init(id: UUID = UUID(), runID: UUID, kind: LocalAgentApprovalKind, title: String, detail: String,
-       lines: [String] = [], toolName: String, allowsChatScope: Bool = true, allowsAlwaysScope: Bool = true) {
+       lines: [String] = [], toolName: String, actionIdentity: String? = nil,
+       allowsChatScope: Bool = true, allowsAlwaysScope: Bool = true) {
     self.id = id
     self.runID = runID
     self.kind = kind
@@ -147,6 +150,7 @@ struct LocalAgentApprovalRequest: Identifiable, Codable, Equatable, Sendable {
     self.detail = detail
     self.lines = lines
     self.toolName = toolName
+    self.actionIdentity = actionIdentity
     self.allowsChatScope = allowsChatScope
     self.allowsAlwaysScope = allowsAlwaysScope
   }

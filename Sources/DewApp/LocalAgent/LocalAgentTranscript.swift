@@ -91,6 +91,9 @@ struct LocalAgentTranscript: Codable, Equatable, Sendable {
   static let currentVersion = 1
   static let maxToolPreviewBytes = 4096
   static let maxReasoningBytes = 32768
+  static let maxTextBytes = 64 * 1024
+  static let maxFieldBytes = 8 * 1024
+  static let maxPathBytes = 4096
 
   var version: Int
   var meta: LocalChatMeta
@@ -139,7 +142,7 @@ struct LocalAgentTranscript: Codable, Equatable, Sendable {
       modelID: chat.meta.model ?? chat.meta.session?.model,
       thinking: LocalAgentThinkingLevel.from(inApp: chat.meta.thinking ?? chat.meta.session?.thinking),
       workingFolderPath: chat.meta.cwd ?? chat.meta.session?.cwd ?? NSHomeDirectory(),
-      fileAccess: (chat.meta.fileAccess ?? chat.meta.session?.permissionTier)?.uiFileAccess ?? .noSandbox,
+      fileAccess: (chat.meta.fileAccess ?? chat.meta.session?.permissionTier)?.uiFileAccess ?? .workspace,
       sessionID: chat.meta.sessionId ?? chat.meta.session?.identifier
     )
     var items: [LocalChatItem] = []
@@ -212,25 +215,54 @@ struct LocalAgentTranscript: Codable, Equatable, Sendable {
     return LocalAgentTranscript(version: currentVersion, meta: meta, items: items)
   }
 
-  /// Clips oversized tool outputs and reasoning blocks before persisting.
+  /// Clips every potentially large field before persisting.
   func bounded() -> LocalAgentTranscript {
     var copy = self
+    copy.meta.modelID = meta.modelID.map { Self.clip($0, maxBytes: Self.maxFieldBytes) }
+    copy.meta.workingFolderPath = Self.clip(meta.workingFolderPath, maxBytes: Self.maxPathBytes)
+    copy.meta.sessionID = meta.sessionID.map { Self.clip($0, maxBytes: Self.maxPathBytes) }
     copy.items = items.map { item in
-      guard case .assistant(let id, let agent, let segments, let status, let createdAt) = item else { return item }
-      let clippedSegments = segments.map { segment -> LocalAssistantSegment in
-        switch segment {
-        case .reasoning(let sid, let text, let collapsed):
-          return .reasoning(id: sid, text: Self.clip(text, maxBytes: Self.maxReasoningBytes), collapsed: collapsed)
-        case .tool(let sid, let callID, let name, let title, let args, let out, let st, let expanded, let url, let shot):
-          return .tool(id: sid, callID: callID, name: name, title: title,
-                       argumentsPreview: args.map { Self.clip($0, maxBytes: Self.maxToolPreviewBytes) },
-                       outputPreview: out.map { Self.clip($0, maxBytes: Self.maxToolPreviewBytes) },
-                       status: st, expanded: expanded, openedURL: url, screenshotPath: shot)
-        default:
-          return segment
+      switch item {
+      case .user(let id, let text, let records, let createdAt):
+        let clippedRecords = records.map { rec -> LocalChatAttachmentRecord in
+          var copy = rec
+          copy.name = Self.clip(copy.name, maxBytes: Self.maxFieldBytes)
+          copy.detail = Self.clip(copy.detail, maxBytes: Self.maxFieldBytes)
+          copy.path = copy.path.map { Self.clip($0, maxBytes: Self.maxPathBytes) }
+          return copy
         }
+        return .user(id: id, text: Self.clip(text, maxBytes: Self.maxTextBytes), attachments: clippedRecords, createdAt: createdAt)
+      case .notice(let id, let text, let createdAt):
+        return .notice(id: id, text: Self.clip(text, maxBytes: Self.maxFieldBytes), createdAt: createdAt)
+      case .assistant(let id, let agent, let segments, let status, let createdAt):
+        let clippedSegments = segments.map { segment -> LocalAssistantSegment in
+          switch segment {
+          case .reasoning(let sid, let text, let collapsed):
+            return .reasoning(id: sid, text: Self.clip(text, maxBytes: Self.maxReasoningBytes), collapsed: collapsed)
+          case .markdown(let sid, let text):
+            return .markdown(id: sid, text: Self.clip(text, maxBytes: Self.maxTextBytes))
+          case .tool(let sid, let callID, let name, let title, let args, let out, let st, let expanded, let url, let shot):
+            return .tool(id: sid, callID: callID, name: Self.clip(name, maxBytes: Self.maxFieldBytes),
+                         title: Self.clip(title, maxBytes: Self.maxFieldBytes),
+                         argumentsPreview: args.map { Self.clip($0, maxBytes: Self.maxToolPreviewBytes) },
+                         outputPreview: out.map { Self.clip($0, maxBytes: Self.maxToolPreviewBytes) },
+                         status: st, expanded: expanded, openedURL: url,
+                         screenshotPath: shot.map { Self.clip($0, maxBytes: Self.maxPathBytes) })
+          case .approval(let sid, let request, let decision, let expired):
+            var copy = request
+            copy.title = Self.clip(copy.title, maxBytes: Self.maxFieldBytes)
+            copy.detail = Self.clip(copy.detail, maxBytes: Self.maxFieldBytes)
+            copy.toolName = Self.clip(copy.toolName, maxBytes: Self.maxFieldBytes)
+            copy.actionIdentity = copy.actionIdentity.map { Self.clip($0, maxBytes: Self.maxFieldBytes) }
+            copy.lines = copy.lines.map { Self.clip($0, maxBytes: Self.maxToolPreviewBytes) }
+            return .approval(id: sid, request: copy, decision: decision, expired: expired)
+          case .error(let sid, let message, let nextStep, let recoverable):
+            return .error(id: sid, message: Self.clip(message, maxBytes: Self.maxFieldBytes),
+                          nextStep: nextStep.map { Self.clip($0, maxBytes: Self.maxFieldBytes) }, recoverable: recoverable)
+          }
+        }
+        return .assistant(id: id, agent: agent, segments: clippedSegments, status: status, createdAt: createdAt)
       }
-      return .assistant(id: id, agent: agent, segments: clippedSegments, status: status, createdAt: createdAt)
     }
     return copy
   }

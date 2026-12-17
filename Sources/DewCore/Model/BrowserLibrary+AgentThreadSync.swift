@@ -105,11 +105,14 @@ extension BrowserLibrary {
   func takeRetiredAgentThreads(_ retired: [UUID: Date], sourcePrivate: Set<UUID> = []) {
     var changed = false
     for (id, at) in retired where retiredAgentThreads[id] == nil {
+      if agentThread(id)?.kind == .local { continue }
       retiredAgentThreads[id] = at
       if sourcePrivate.contains(id) { privatelyRetiredAgentThreads.insert(id) }
       changed = true
     }
-    for id in sourcePrivate where agentThread(id)?.isRemote == false { updateAgentThread(id) { $0.sourceIsPrivate = true } }
+    for id in sourcePrivate where agentThread(id)?.isRemote == false && agentThread(id)?.kind != .local {
+      updateAgentThread(id) { $0.sourceIsPrivate = true }
+    }
     if changed { changeLog.touchSetting(SettingKey.retiredAgentThreads) }
   }
 

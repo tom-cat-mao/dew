@@ -44,7 +44,7 @@ public actor PiRpcRuntime: LocalAgentRuntime {
 
   private struct PendingApproval {
     var method: String
-    var optionValues: [String]
+    var options: [LocalApprovalOption]
   }
 
   private let configuration: LocalAgentRuntimeConfiguration
@@ -71,6 +71,9 @@ public actor PiRpcRuntime: LocalAgentRuntime {
   private var state: LocalAgentRunState = .idle
   private var intentionalStop = false
   private var hasStarted = false
+  private var starting = false
+  private var startWaiters: [CheckedContinuation<Void, Error>] = []
+  private var sendTail: Task<Void, Error>?
   private var processStartedHandler: (@Sendable (AgentSession) async -> Void)?
 
   public init(configuration: LocalAgentRuntimeConfiguration,
@@ -97,6 +100,31 @@ public actor PiRpcRuntime: LocalAgentRuntime {
   }
 
   public func start() async throws {
+    if starting {
+      try await withCheckedThrowingContinuation { startWaiters.append($0) }
+      return
+    }
+    if let transport, transport.processID > 0, !intentionalStop { return }
+    starting = true
+    do {
+      try await performStart()
+      finishStart(nil)
+    } catch {
+      finishStart(error)
+      throw error
+    }
+  }
+
+  private func finishStart(_ error: Error?) {
+    starting = false
+    let waiters = startWaiters
+    startWaiters.removeAll()
+    for waiter in waiters {
+      if let error { waiter.resume(throwing: error) } else { waiter.resume() }
+    }
+  }
+
+  private func performStart() async throws {
     if let transport, transport.processID > 0, !intentionalStop { return }
     if hasStarted, transport != nil { return }
     hasStarted = true
@@ -192,6 +220,8 @@ public actor PiRpcRuntime: LocalAgentRuntime {
 
   public func stop() async {
     intentionalStop = true
+    sendTail?.cancel()
+    sendTail = nil
     if turnActive, let turnID = currentTurnID {
       finishTurn(turnID: turnID, reason: .canceled, error: nil)
     }
@@ -228,6 +258,18 @@ public actor PiRpcRuntime: LocalAgentRuntime {
   // MARK: Sending and canceling
 
   public func send(_ prompt: LocalAgentPrompt, behavior: LocalAgentSendBehavior = .prompt) async throws {
+    let previous = sendTail
+    let task = Task { [weak self] () throws -> Void in
+      _ = await previous?.result
+      guard let self else { throw LocalAgentRuntimeError.notRunning }
+      try await self.performSend(prompt, behavior: behavior)
+    }
+    sendTail = task
+    try await task.value
+  }
+
+  private func performSend(_ prompt: LocalAgentPrompt, behavior: LocalAgentSendBehavior) async throws {
+    if Task.isCancelled { throw LocalAgentRuntimeError.notRunning }
     if transport == nil || state == .suspended || state == .failed || state == .canceled {
       try await start()
     }
@@ -301,10 +343,8 @@ public actor PiRpcRuntime: LocalAgentRuntime {
         response["confirmed"] = .bool(decision.allows)
       }
     case "select":
-      if case .selected(let value) = decision {
-        response["value"] = .string(value)
-      } else if decision.allows, let first = approval.optionValues.first {
-        response["value"] = .string(first)
+      if let option = Self.selectOption(for: decision, in: approval.options) {
+        response["value"] = .string(option.id)
       } else {
         response["cancelled"] = .bool(true) // lint: spelling-ok pi RPC response key
       }
@@ -316,6 +356,24 @@ public actor PiRpcRuntime: LocalAgentRuntime {
     }
     emit(.approvalResolved(requestID: requestID, decision: decision))
     updateStateAfterApprovals()
+  }
+
+  private static func selectOption(for decision: LocalApprovalDecision,
+                                  in options: [LocalApprovalOption]) -> LocalApprovalOption? {
+    switch decision {
+    case .cancel:
+      return nil
+    case .selected(let value):
+      return options.first { $0.id == value }
+    case .allowOnce:
+      return options.first { $0.kind == .allowOnce }
+    case .allowSession:
+      return options.first { $0.kind == .allowSession }
+    case .allowAlways:
+      return options.first { $0.kind == .allowAlways }
+    case .reject:
+      return options.first { $0.kind == .reject }
+    }
   }
 
   // MARK: Wire
@@ -417,9 +475,8 @@ public actor PiRpcRuntime: LocalAgentRuntime {
       }
       let title = toolName.map { "Allow \($0)?" }
         ?? object["title"]?.string ?? object["message"]?.string ?? "Allow tool call?"
-      let message = parsedDetails ? nil : object["message"]?.string
+      let message = object["message"]?.string
       var options: [LocalApprovalOption] = []
-      var optionValues: [String] = []
       if method == "confirm" {
         options = [LocalApprovalOption(id: "allow", title: "Allow once", kind: .allowOnce),
                    LocalApprovalOption(id: "reject", title: "Reject", kind: .reject)]
@@ -427,14 +484,14 @@ public actor PiRpcRuntime: LocalAgentRuntime {
         for (index, item) in rawOptions.enumerated() {
           let value = item.string ?? item["value"]?.string ?? item["label"]?.string ?? "\(index)"
           let name = item.string ?? item["label"]?.string ?? item["name"]?.string ?? value
-          optionValues.append(value)
-          options.append(LocalApprovalOption(id: value, title: name, kind: .other))
+          options.append(LocalApprovalOption(id: value, title: name,
+                                             kind: Self.optionKind(id: value, title: name)))
         }
       } else {
         options = [LocalApprovalOption(id: "allow", title: "Allow once", kind: .allowOnce),
                    LocalApprovalOption(id: "reject", title: "Reject", kind: .reject)]
       }
-      pendingApprovals[id] = PendingApproval(method: method, optionValues: optionValues)
+      pendingApprovals[id] = PendingApproval(method: method, options: options)
       if let toolCallID {
         if var tool = tools[toolCallID] {
           tool.status = .awaitingApproval
@@ -448,8 +505,11 @@ public actor PiRpcRuntime: LocalAgentRuntime {
           emit(.toolStarted(tool))
         }
       }
-      emit(.approvalRequested(LocalApprovalRequest(id: id, toolCallID: toolCallID, title: title, message: message,
-                                                   options: options)))
+      let resolvedToolName = toolName ?? object["title"]?.string
+      let identity = resolvedToolName.map { LocalApprovalIdentity.make(toolName: $0, input: parsedInput) }
+      emit(.approvalRequested(LocalApprovalRequest(
+        id: id, toolCallID: toolCallID, toolName: resolvedToolName, input: parsedInput, actionIdentity: identity,
+        title: title, message: message, options: options)))
       state = .waitingForApproval
       emit(.state(.waitingForApproval))
     case "notify":
@@ -462,6 +522,21 @@ public actor PiRpcRuntime: LocalAgentRuntime {
         try? write(["type": .string("extension_ui_response"), "id": .string(id), "cancelled": .bool(true)]) // lint: spelling-ok pi RPC response key
       }
     }
+  }
+
+  private static func optionKind(id: String, title: String) -> LocalApprovalOption.Kind {
+    let raw = id.lowercased()
+    let name = title.lowercased()
+    let combined = raw + " " + name
+    if combined.contains("always") { return .allowAlways }
+    if combined.contains("session") || combined.contains("chat") { return .allowSession }
+    if combined.contains("reject") || combined.contains("deny") || combined.contains("cancel") || combined.contains("don't") || combined.contains("no") {
+      return .reject
+    }
+    if combined.contains("allow") || combined.contains("approve") || combined.contains("yes") || combined.contains("accept") {
+      return .allowOnce
+    }
+    return .other
   }
 
   private func handleEvent(type: String, object: [String: JSONValue]) {

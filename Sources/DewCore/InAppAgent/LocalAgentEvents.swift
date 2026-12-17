@@ -125,19 +125,36 @@ public struct LocalApprovalOption: Codable, Equatable, Sendable {
 public struct LocalApprovalRequest: Codable, Equatable, Sendable, Identifiable {
   public var id: String
   public var toolCallID: String?
+  public var toolName: String?
+  public var input: JSONValue?
+  /// Stable identity of the exact tool call (tool name and canonical arguments), so "Always allow" can never cover
+  /// another invocation with the same tool name and different arguments.
+  public var actionIdentity: String?
   public var title: String
   public var message: String?
   public var options: [LocalApprovalOption]
   public var createdAt: Date
 
-  public init(id: String, toolCallID: String? = nil, title: String, message: String? = nil,
+  public init(id: String, toolCallID: String? = nil, toolName: String? = nil, input: JSONValue? = nil,
+              actionIdentity: String? = nil, title: String, message: String? = nil,
               options: [LocalApprovalOption], createdAt: Date = Date()) {
     self.id = id
     self.toolCallID = toolCallID
+    self.toolName = toolName
+    self.input = input
+    self.actionIdentity = actionIdentity
     self.title = title
     self.message = message
     self.options = options
     self.createdAt = createdAt
+  }
+}
+
+public enum LocalApprovalIdentity {
+  /// A deterministic identity for the exact action: tool name plus canonical JSON arguments.
+  public static func make(toolName: String, input: JSONValue?) -> String {
+    let arguments = input.map { String(decoding: $0.encodedLine(), as: UTF8.self) } ?? "null"
+    return toolName + "|" + arguments
   }
 }
 

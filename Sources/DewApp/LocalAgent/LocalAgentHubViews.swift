@@ -28,6 +28,7 @@ enum LocalAgentHubIntegration {
   }
 
   static func newHubChat(in app: AppState) {
+    if let preferences = app.services.localAgents?.preferences, !preferences.isEnabled { return }
     let store = LocalAgentStore.forApp(app)
     let defaultAgent = app.services.localAgents?.preferences.defaultAgent.uiKind ?? .pi
     store.createNewThread(in: app, surface: .hub, agent: defaultAgent, openInHub: true)
@@ -76,7 +77,10 @@ enum LocalAgentHubIntegration {
   }
 
   static func askDewPanel(app: AppState) -> NSView {
-    LocalAgentChatPanel(app: app)
+    if let preferences = app.services.localAgents?.preferences, !preferences.isEnabled {
+      return AskDewPanel(app: app)
+    }
+    return LocalAgentChatPanel(app: app)
   }
 
   static func threadMark(app: AppState) -> any ThreadRowMark {

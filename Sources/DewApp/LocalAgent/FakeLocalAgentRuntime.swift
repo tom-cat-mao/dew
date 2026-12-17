@@ -181,9 +181,11 @@ final class FakeLocalAgentRuntime: LocalAgentRuntime {
       active.onEvent(.toolUpdated(runID: runID, callID: callID, status: status, outputPreview: output,
                                   openedURL: url, screenshotPath: nil))
     case .approval(let kind, let title, let detail, let lines, let toolName, let allowsChat, let allowsAlways):
+      let identity = toolName + "|" + lines.joined(separator: "\n")
       let req = LocalAgentApprovalRequest(
         runID: runID, kind: kind, title: title, detail: detail, lines: lines,
-        toolName: toolName, allowsChatScope: allowsChat, allowsAlwaysScope: allowsAlways
+        toolName: toolName, actionIdentity: identity,
+        allowsChatScope: allowsChat, allowsAlwaysScope: allowsAlways
       )
       active.pendingApprovalID = req.id
       activeRuns[threadID] = active

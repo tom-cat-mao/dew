@@ -132,6 +132,9 @@ final class PiRpcRuntimeTests: XCTestCase {
     }) else { return XCTFail("no approval request") }
     XCTAssertEqual(request.id, "ui-1")
     XCTAssertEqual(request.toolCallID, "call-1")
+    XCTAssertEqual(request.toolName, "mcp__dew__open")
+    XCTAssertEqual(request.actionIdentity,
+                   LocalApprovalIdentity.make(toolName: "mcp__dew__open", input: ["url": "https://example.com"]))
     XCTAssertFalse(transport.written.contains { ($0["type"] as? String) == "extension_ui_response" },
                    "runtime must not auto-approve")
     await runtime.respondToApproval(requestID: "ui-1", decision: .allowOnce)
@@ -253,4 +256,109 @@ final class PiRpcRuntimeTests: XCTestCase {
     XCTAssertTrue(events.contains { if case .processExited(let code, _) = $0 { return code == 1 }; return false }, "\(events)")
     XCTAssertTrue(events.contains { if case .state(.failed) = $0 { return true }; return false })
   }
+  func testPiStartIsSerializedUntilHandshakeCompletes() async throws {
+    let queue = LocalAgentEventQueue()
+    let transport = FakeLocalAgentTransport()
+    let config = try makeTestRuntimeConfiguration(agent: .pi)
+    let runtime = PiRpcRuntime(configuration: config, eventQueue: queue, transportFactory: { _ in transport })
+    let stateIDs = LockedList<String>()
+    transport.onWrite = { object in
+      guard (object["type"] as? String) == "get_state", let id = object["id"] as? String else { return }
+      stateIDs.append(id)
+    }
+    let first = Task { try await runtime.start() }
+    let stateWrite = await transport.waitForWrite(method: "get_state")
+    let stateID = try XCTUnwrap(stateWrite?["id"] as? String)
+    let secondDone = LockedList<Bool>()
+    let second = Task {
+      try await runtime.start()
+      secondDone.append(true)
+    }
+    try? await Task.sleep(for: .milliseconds(60))
+    XCTAssertTrue(secondDone.get().isEmpty, "the second start waits for the first handshake")
+    XCTAssertEqual(stateIDs.get(), [stateID])
+    transport.emit(["type": "response", "id": stateID, "success": true, "data": [
+      "sessionFile": "/tmp/session.jsonl", "sessionId": "s1",
+    ]])
+    try await first.value
+    try await second.value
+    XCTAssertEqual(secondDone.get().count, 1)
+  }
+
+  func testPiSendIsSerializedAndPreservesPromptOrder() async throws {
+    let queue = LocalAgentEventQueue()
+    let transport = FakeLocalAgentTransport()
+    let config = try makeTestRuntimeConfiguration(agent: .pi)
+    let runtime = PiRpcRuntime(configuration: config, eventQueue: queue, transportFactory: { _ in transport })
+    let promptIDs = LockedList<String>()
+    transport.onWrite = { object in
+      guard let type = object["type"] as? String, let id = object["id"] as? String else { return }
+      if type == "get_state" {
+        transport.emit(["type": "response", "id": id, "success": true, "data": ["sessionFile": "/tmp/s.jsonl"]])
+      } else if type == "prompt" {
+        promptIDs.append(id)
+      } else if type == "clear_queue" || type == "abort" {
+        transport.emit(["type": "response", "id": id, "success": true, "data": [:]])
+      }
+    }
+    try await runtime.start()
+    _ = await collectEvents(queue, stop: { if case .state(.idle) = $0 { return true }; return false })
+    transport.clearWritten()
+    let first = Task { try await runtime.send(LocalAgentPrompt(text: "one", turnID: UUID()), behavior: .prompt) }
+    let firstWriteRaw = await transport.waitForWrite(method: "prompt")
+    let firstWrite = try XCTUnwrap(firstWriteRaw)
+    let firstID = try XCTUnwrap(firstWrite["id"] as? String)
+    let second = Task { try await runtime.send(LocalAgentPrompt(text: "two", turnID: UUID()), behavior: .prompt) }
+    try? await Task.sleep(for: .milliseconds(60))
+    XCTAssertEqual(transport.written(method: "prompt").count, 1, "the second send waits for the first response")
+    transport.emit(["type": "response", "id": firstID, "success": true, "data": ["disposition": "started"]])
+    let deadline = Date().addingTimeInterval(2)
+    while transport.written(method: "prompt").count < 2, Date() < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+    let writtenPrompts = transport.written(method: "prompt")
+    XCTAssertEqual(writtenPrompts.count, 2)
+    XCTAssertEqual(writtenPrompts.map { $0["message"] as? String }, ["one", "two"])
+    let secondID = try XCTUnwrap(writtenPrompts[1]["id"] as? String)
+    transport.emit(["type": "response", "id": secondID, "success": true, "data": ["disposition": "started"]])
+    try await first.value
+    try await second.value
+  }
+
+  func testPiSelectRespondsWithRequestedOptionByKindNotFirst() async throws {
+    let queue = LocalAgentEventQueue()
+    let transport = FakeLocalAgentTransport()
+    let config = try makeTestRuntimeConfiguration(agent: .pi)
+    let runtime = PiRpcRuntime(configuration: config, eventQueue: queue, transportFactory: { _ in transport })
+    transport.onWrite = { object in
+      guard let type = object["type"] as? String, let id = object["id"] else { return }
+      if type == "get_state" {
+        transport.emit(["type": "response", "id": id, "success": true, "data": ["sessionFile": "/tmp/s.jsonl"]])
+      }
+    }
+    try await runtime.start()
+    _ = await collectEvents(queue, stop: { if case .state(.idle) = $0 { return true }; return false })
+    transport.clearWritten()
+    let options: [[String: Any]] = [
+      ["value": "always", "label": "Always allow"],
+      ["value": "once", "label": "Allow once"],
+      ["value": "reject", "label": "Reject"],
+    ]
+    transport.emit(["type": "extension_ui_request", "id": "sel-1", "method": "select",
+                    "title": "Pick", "options": options])
+    let events = await collectEvents(queue, stop: { if case .approvalRequested = $0 { return true }; return false })
+    guard case .approvalRequested(let request)? = events.last(where: {
+      if case .approvalRequested = $0 { return true }; return false
+    }) else { return XCTFail("no select request") }
+    XCTAssertEqual(request.options.map(\.kind), [.allowAlways, .allowOnce, .reject])
+    await runtime.respondToApproval(requestID: request.id, decision: .allowOnce)
+    var response = try XCTUnwrap(transport.written.first { ($0["id"] as? String) == "sel-1" })
+    XCTAssertEqual(response["value"] as? String, "once", "allow_once must be chosen, not the first option")
+
+    transport.emit(["type": "extension_ui_request", "id": "sel-2", "method": "select",
+                    "title": "Pick", "options": options])
+    _ = await collectEvents(queue, stop: { if case .approvalRequested = $0 { return true }; return false })
+    await runtime.respondToApproval(requestID: "sel-2", decision: .selected("not-offered"))
+    response = try XCTUnwrap(transport.written.first { ($0["id"] as? String) == "sel-2" })
+    XCTAssertEqual(response["cancelled"] as? Bool, true) // lint: spelling-ok pi RPC response key
+  }
+
 }

@@ -63,6 +63,8 @@ public actor DshAcpProcess {
   private var sessions: [String: DshAcpRuntime] = [:]
   private var initialized = false
   private var intentionalStop = false
+  private var starting = false
+  private var startWaiters: [CheckedContinuation<Void, Error>] = []
   private var capabilities = DshCapabilities(imagePromptSupported: false, sessionClose: false, sessionList: false, sessionResume: false)
   private var lastExit: (Int32?, Int32?)?
 
@@ -84,6 +86,31 @@ public actor DshAcpProcess {
   }
 
   public func start() async throws {
+    if let transport, transport.processID > 0, initialized, !intentionalStop { return }
+    if starting {
+      try await withCheckedThrowingContinuation { startWaiters.append($0) }
+      return
+    }
+    starting = true
+    do {
+      try await performStart()
+      finishStart(nil)
+    } catch {
+      finishStart(error)
+      throw error
+    }
+  }
+
+  private func finishStart(_ error: Error?) {
+    starting = false
+    let waiters = startWaiters
+    startWaiters.removeAll()
+    for waiter in waiters {
+      if let error { waiter.resume(throwing: error) } else { waiter.resume() }
+    }
+  }
+
+  private func performStart() async throws {
     if let transport, transport.processID > 0, initialized, !intentionalStop { return }
     intentionalStop = false
     let newTransport = try configuration.transportFactory(configuration.transport)
@@ -324,6 +351,8 @@ public actor DshAcpRuntime: LocalAgentRuntime {
   private var toolNames: [String: String] = [:]
   private var state: LocalAgentRunState = .idle
   private var hasStarted = false
+  private var starting = false
+  private var startWaiters: [CheckedContinuation<Void, Error>] = []
   private var processStartedHandler: (@Sendable (AgentSession) async -> Void)?
 
   public init(configuration: LocalAgentRuntimeConfiguration,
@@ -359,9 +388,19 @@ public actor DshAcpRuntime: LocalAgentRuntime {
     let executable = launch?.executable ?? URL(fileURLWithPath: "/usr/bin/env")
     let dshHome = LocalAgentEnvironment.resolvedDshHome(login: configuration.loginEnvironment,
                                                         overridePath: configuration.dshHomeOverride, env: baseEnv)
-    let overlay = (try? DshAcpOverlay.install(in: configuration.workspace.stateDirectory,
-                                              dshDataDirectory: configuration.dshDataDirectory))
-      ?? configuration.workspace.stateDirectory.appendingPathComponent(DshAcpOverlay.fileName)
+    let overlayDirectory: URL
+    if let data = configuration.dshDataDirectory {
+      overlayDirectory = data.appendingPathComponent("overlays/\(Self.stableKey(for: configuration))", isDirectory: true)
+    } else {
+      overlayDirectory = configuration.workspace.stateDirectory
+    }
+    let overlay = (try? DshAcpOverlay.install(in: overlayDirectory,
+                                              dshDataDirectory: configuration.dshDataDirectory,
+                                              permissionTier: configuration.permissionTier,
+                                              askBeforeTools: configuration.askBeforeTools,
+                                              model: configuration.model, thinking: configuration.thinking,
+                                              cwd: configuration.cwd))
+      ?? overlayDirectory.appendingPathComponent(DshAcpOverlay.fileName)
     let userWebPatch = dshHome.appendingPathComponent("profiles/web/cordis.patch.yml")
     var args = launch?.argumentsPrefix ?? []
     args += ["--profile", "acp"]
@@ -372,16 +411,38 @@ public actor DshAcpRuntime: LocalAgentRuntime {
     var env = LocalAgentEnvironment.forRun(
       kind: .dsh, login: configuration.loginEnvironment, runID: configuration.runID,
       endpointURL: configuration.mcpEndpointURL, token: configuration.mcpToken,
-      permissionTier: configuration.permissionTier, askBeforeTools: configuration.askBeforeTools, dshHome: dshHome)
+      permissionTier: configuration.permissionTier, askBeforeTools: configuration.askBeforeTools, dshHome: dshHome,
+      model: configuration.model, thinking: configuration.thinking)
     // The shared process serves several runs: no run's bearer token belongs in its environment.
     env.removeValue(forKey: "DEW_MCP_URL")
     env.removeValue(forKey: "DEW_MCP_TOKEN")
     env.removeValue(forKey: "DEW_RUN_ID")
     env["DSH_HOME"] = dshHome.path
     env["DSH_PERMISSION_MODE"] = configuration.permissionTier.dshPermissionMode
+    env["DSH_APPROVAL"] = configuration.askBeforeTools ? "ask" : "never"
     let transport = LocalAgentTransportConfiguration(
       executable: executable, arguments: args, environment: env, currentDirectory: configuration.cwd, label: "dsh")
     return DshAcpProcessConfiguration(transport: transport, transportFactory: transportFactory)
+  }
+
+  /// Stable key for the process-wide overlay directory: every value pinned in the overlay is part of it.
+  public static func stableKey(for configuration: LocalAgentRuntimeConfiguration) -> String {
+    var hash: UInt64 = 14_695_981_039_346_656_037
+    let parts = [
+      configuration.permissionTier.rawValue,
+      configuration.askBeforeTools ? "ask" : "never",
+      configuration.model ?? "",
+      configuration.thinking ?? "",
+      configuration.cwd.standardizedFileURL.path,
+      configuration.dshDataDirectory?.standardizedFileURL.path ?? "",
+      configuration.dshExecutableOverride ?? "",
+      configuration.dshHomeOverride ?? "",
+    ].joined(separator: "|")
+    for byte in parts.utf8 {
+      hash ^= UInt64(byte)
+      hash = hash &* 1_099_511_628_211
+    }
+    return String(hash, radix: 16)
   }
 
   public func setProcessStartedHandler(_ handler: @escaping @Sendable (AgentSession) async -> Void) async {
@@ -389,6 +450,31 @@ public actor DshAcpRuntime: LocalAgentRuntime {
   }
 
   public func start() async throws {
+    if hasStarted, sessionID != nil, state != .suspended, state != .failed, state != .canceled { return }
+    if starting {
+      try await withCheckedThrowingContinuation { startWaiters.append($0) }
+      return
+    }
+    starting = true
+    do {
+      try await performStart()
+      finishStart(nil)
+    } catch {
+      finishStart(error)
+      throw error
+    }
+  }
+
+  private func finishStart(_ error: Error?) {
+    starting = false
+    let waiters = startWaiters
+    startWaiters.removeAll()
+    for waiter in waiters {
+      if let error { waiter.resume(throwing: error) } else { waiter.resume() }
+    }
+  }
+
+  private func performStart() async throws {
     if hasStarted, sessionID != nil, state != .suspended, state != .failed, state != .canceled { return }
     emit(.state(.starting))
     let baseEnv = LocalAgentEnvironment.base(login: configuration.loginEnvironment)
@@ -406,20 +492,32 @@ public actor DshAcpRuntime: LocalAgentRuntime {
       let mcpServer = mcpServerJSON()
       var resumed = false
       if let existing = sessionRecord.dshSessionID, !existing.isEmpty,
-         sessionRecord.permissionTier == nil || sessionRecord.permissionTier == configuration.permissionTier,
+         sessionRecord.permissionTier == configuration.permissionTier,
          capabilities.sessionResume {
+        var resumeResponse: JSONValue?
         do {
-          let response = try await process.request("session/resume", params: [
+          resumeResponse = try await process.request("session/resume", params: [
             "sessionId": .string(existing),
             "cwd": .string(configuration.cwd.path),
             "mcpServers": .array([mcpServer]),
           ], timeout: 30)
-          sessionID = existing
-          await process.attach(sessionID: existing, runtime: self)
-          resumed = true
-          try await apply(response: response, resumed: true)
         } catch {
           emit(.notice("Couldn't resume the dsh session; starting a new one."))
+        }
+        if let response = resumeResponse {
+          sessionID = existing
+          sessionRecord.cwd = configuration.cwd.path
+          sessionRecord.permissionTier = configuration.permissionTier
+          await process.attach(sessionID: existing, runtime: self)
+          do {
+            try await apply(response: response, resumed: true)
+            resumed = true
+          } catch {
+            sessionID = nil
+            sessionRecord.dshSessionID = nil
+            await process.closeSession(sessionID: existing)
+            throw error
+          }
         }
       }
       if !resumed {
@@ -466,29 +564,31 @@ public actor DshAcpRuntime: LocalAgentRuntime {
   private func applyRequestedConfig() async throws {
     guard let sessionID else { return }
     if let model = configuration.model, !model.isEmpty {
-      if let option = configOptions.first(where: { $0.id == "model" }) {
-        if option.currentValue != model {
-          guard option.choices.isEmpty || option.choices.contains(where: { $0.value == model }) else {
-            throw LocalAgentRuntimeError.unsupported("That dsh model isn't offered by this dsh session. Pick one from the model list.")
-          }
-          let response = try await process.request("session/set_config_option", params: [
-            "sessionId": .string(sessionID), "configId": .string("model"), "value": .string(model),
-          ], timeout: 15)
-          configOptions = response["configOptions"]?.array?.compactMap(Self.configOption) ?? configOptions
+      guard let option = configOptions.first(where: { $0.id == "model" }) else {
+        throw LocalAgentRuntimeError.unsupported("This dsh session doesn't expose a model setting to pin \(model).")
+      }
+      if option.currentValue != model {
+        guard option.choices.isEmpty || option.choices.contains(where: { $0.value == model }) else {
+          throw LocalAgentRuntimeError.unsupported("That dsh model isn't offered by this dsh session. Pick one from the model list.")
         }
+        let response = try await process.request("session/set_config_option", params: [
+          "sessionId": .string(sessionID), "configId": .string("model"), "value": .string(model),
+        ], timeout: 15)
+        configOptions = response["configOptions"]?.array?.compactMap(Self.configOption) ?? configOptions
       }
     }
     if let thinking = configuration.thinking, !thinking.isEmpty {
-      if let option = configOptions.first(where: { $0.id == "reasoning_effort" }) {
-        if option.currentValue != thinking {
-          guard option.choices.isEmpty || option.choices.contains(where: { $0.value == thinking }) else {
-            throw LocalAgentRuntimeError.unsupported("That dsh reasoning effort isn't offered by this dsh session.")
-          }
-          let response = try await process.request("session/set_config_option", params: [
-            "sessionId": .string(sessionID), "configId": .string("reasoning_effort"), "value": .string(thinking),
-          ], timeout: 15)
-          configOptions = response["configOptions"]?.array?.compactMap(Self.configOption) ?? configOptions
+      guard let option = configOptions.first(where: { $0.id == "reasoning_effort" }) else {
+        throw LocalAgentRuntimeError.unsupported("This dsh session doesn't expose a reasoning effort setting to pin \(thinking).")
+      }
+      if option.currentValue != thinking {
+        guard option.choices.isEmpty || option.choices.contains(where: { $0.value == thinking }) else {
+          throw LocalAgentRuntimeError.unsupported("That dsh reasoning effort isn't offered by this dsh session.")
         }
+        let response = try await process.request("session/set_config_option", params: [
+          "sessionId": .string(sessionID), "configId": .string("reasoning_effort"), "value": .string(thinking),
+        ], timeout: 15)
+        configOptions = response["configOptions"]?.array?.compactMap(Self.configOption) ?? configOptions
       }
     }
   }
@@ -607,10 +707,14 @@ public actor DshAcpRuntime: LocalAgentRuntime {
   }
 
   public func cancel() async {
-    guard promptInFlight, let turnID = activeTurnID, let sessionID else { return }
+    guard promptInFlight, let turnID = activeTurnID, let sessionID else {
+      cancelQueuedPrompts()
+      return
+    }
     if activeTurnID == turnID, state == .stopping { return }
     state = .stopping
     emit(.state(.stopping))
+    cancelQueuedPrompts()
     await resolvePendingApprovalsAsCanceledAsync()
     await process.notify("session/cancel", params: ["sessionId": .string(sessionID)])
     cancelTimer?.cancel()
@@ -659,25 +763,32 @@ public actor DshAcpRuntime: LocalAgentRuntime {
   public func respondToApproval(requestID: String, decision: LocalApprovalDecision) async {
     guard let approval = pendingApprovals.removeValue(forKey: requestID) else { return }
     let result: JSONValue
-    if decision == .cancel {
-      result = ["outcome": .object(["outcome": .string("cancelled")])] // lint: spelling-ok ACP wire value
+    if let option = Self.selectOption(for: decision, in: approval.options) {
+      result = ["outcome": .object(["outcome": .string("selected"), "optionId": .string(option.id)])]
     } else {
-      let option: LocalApprovalOption?
-      if decision.allows {
-        option = approval.options.first { $0.kind == .allowOnce || $0.kind == .allowSession || $0.kind == .allowAlways }
-          ?? approval.options.first { $0.kind == .other }
-      } else {
-        option = approval.options.first { $0.kind == .reject }
-      }
-      if let option {
-        result = ["outcome": .object(["outcome": .string("selected"), "optionId": .string(option.id)])]
-      } else {
-        result = ["outcome": .object(["outcome": .string("cancelled")])] // lint: spelling-ok ACP wire value
-      }
+      result = ["outcome": .object(["outcome": .string("cancelled")])] // lint: spelling-ok ACP wire value
     }
     await process.respondToPermission(id: approval.rpcID, result: result)
     emit(.approvalResolved(requestID: requestID, decision: decision))
     updateStateAfterApprovals()
+  }
+
+  private static func selectOption(for decision: LocalApprovalDecision,
+                                   in options: [LocalApprovalOption]) -> LocalApprovalOption? {
+    switch decision {
+    case .cancel:
+      return nil
+    case .selected(let value):
+      return options.first { $0.id == value }
+    case .allowOnce:
+      return options.first { $0.kind == .allowOnce }
+    case .allowSession:
+      return options.first { $0.kind == .allowSession }
+    case .allowAlways:
+      return options.first { $0.kind == .allowAlways }
+    case .reject:
+      return options.first { $0.kind == .reject }
+    }
   }
 
   // MARK: Incoming ACP
@@ -730,20 +841,19 @@ public actor DshAcpRuntime: LocalAgentRuntime {
 
   public func receivePermissionRequest(id: JSONRPCID, params: JSONValue) {
     guard let object = params.object else { return }
-    let toolCallID = object["toolCall"]?.object?["toolCallId"]?.string
-    let toolName = toolCallID.flatMap { toolNames[$0] } ?? "tool call"
+    let toolCall = object["toolCall"]?.object
+    let toolCallID = toolCall?["toolCallId"]?.string
+    let knownTool = toolCallID.flatMap { tools[$0] }
+    let toolName = knownTool?.name ?? toolNames[toolCallID ?? ""] ?? toolCall?["title"]?.string ?? "tool call"
+    let rawInput = toolCall?["rawInput"] ?? knownTool?.input
     let rawOptions = object["options"]?.array ?? []
     var options: [LocalApprovalOption] = []
     for item in rawOptions {
       guard let option = item.object, let optionID = option["optionId"]?.string else { continue }
       let name = option["name"]?.string ?? optionID
       let rawKind = option["kind"]?.string ?? ""
-      let kind: LocalApprovalOption.Kind
-      if rawKind.contains("allow_always") || rawKind.contains("allow_session") { kind = .allowAlways }
-      else if rawKind.contains("allow_once") || rawKind.contains("allow") { kind = .allowOnce }
-      else if rawKind.contains("reject") { kind = .reject }
-      else { kind = .other }
-      options.append(LocalApprovalOption(id: optionID, title: name, kind: kind))
+      options.append(LocalApprovalOption(id: optionID, title: name,
+                                         kind: Self.optionKind(rawKind: rawKind, optionID: optionID, title: name)))
     }
     if options.isEmpty {
       options = [LocalApprovalOption(id: "allow-once", title: "Allow once", kind: .allowOnce),
@@ -756,11 +866,31 @@ public actor DshAcpRuntime: LocalAgentRuntime {
       tools[toolCallID] = tool
       emit(.toolUpdated(tool))
     }
+    let identity = LocalApprovalIdentity.make(toolName: toolName, input: rawInput)
     emit(.approvalRequested(LocalApprovalRequest(
-      id: requestID, toolCallID: toolCallID, title: "Allow \(toolName)?",
+      id: requestID, toolCallID: toolCallID, toolName: toolName, input: rawInput, actionIdentity: identity,
+      title: "Allow \(toolName)?",
       message: "dsh wants to run \(toolName) with wider access.", options: options)))
     state = .waitingForApproval
     emit(.state(.waitingForApproval))
+  }
+
+  private static func optionKind(rawKind: String, optionID: String, title: String) -> LocalApprovalOption.Kind {
+    let kind = rawKind.lowercased()
+    if kind.contains("allow_always") || kind == "always" { return .allowAlways }
+    if kind.contains("allow_session") || kind == "session" { return .allowSession }
+    if kind.contains("allow_once") || kind == "allow" { return .allowOnce }
+    if kind.contains("reject") || kind == "deny" { return .reject }
+    let combined = (kind + " " + optionID + " " + title).lowercased()
+    if combined.contains("always") { return .allowAlways }
+    if combined.contains("session") || combined.contains("chat") { return .allowSession }
+    if combined.contains("reject") || combined.contains("deny") || combined.contains("cancel") || combined.contains("don't") {
+      return .reject
+    }
+    if combined.contains("allow") || combined.contains("approve") || combined.contains("accept") {
+      return .allowOnce
+    }
+    return .other
   }
 
   public func handleProcessExit(code: Int32?, signal: Int32?) {

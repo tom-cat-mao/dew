@@ -69,7 +69,7 @@ final class LocalAgentConfigurationTests: XCTestCase {
     XCTAssertTrue(preferences.isEnabled)
     XCTAssertEqual(preferences.defaultAgent, .pi)
     XCTAssertTrue(preferences.askBeforeTools)
-    XCTAssertEqual(preferences.fileAccess, .dangerFullAccess)
+    XCTAssertEqual(preferences.fileAccess, .workspaceWrite)
     XCTAssertEqual(preferences.piConfigMode, .user)
     XCTAssertNil(preferences.model(for: .pi))
     preferences.isEnabled = false
@@ -92,4 +92,57 @@ final class LocalAgentConfigurationTests: XCTestCase {
     XCTAssertEqual(preferences.workingFolderPath, "/tmp/project")
     XCTAssertEqual(preferences.idleTimeout, 120)
   }
+  func testDshOverlayPinsSandboxApprovalAndModel() throws {
+    let data = URL(fileURLWithPath: "/tmp/dew-dsh-data")
+    let ask = DshAcpOverlay.source(dshDataDirectory: data, permissionTier: .workspaceWrite,
+                                   askBeforeTools: true, model: "provider/model", thinking: "high")
+    XCTAssertTrue(ask.contains("sandbox: workspace-write"))
+    XCTAssertTrue(ask.contains("approval: ask"))
+    XCTAssertTrue(ask.contains("default: 'provider/model'"))
+    XCTAssertTrue(ask.contains("reasoningEffort: 'high'"))
+    let full = DshAcpOverlay.source(dshDataDirectory: data, permissionTier: .dangerFullAccess, askBeforeTools: true)
+    XCTAssertTrue(full.contains("sandbox: danger-full-access"))
+    XCTAssertTrue(full.contains("approval: ask"), "askBeforeTools still gates full-access presets")
+    let noAsk = DshAcpOverlay.source(dshDataDirectory: data, permissionTier: .readOnly, askBeforeTools: false)
+    XCTAssertTrue(noAsk.contains("sandbox: read-only"))
+    XCTAssertTrue(noAsk.contains("approval: never"))
+    let env = LocalAgentEnvironment.forRun(kind: .dsh, login: ["PATH": "/usr/bin"],
+                                           runID: UUID(), endpointURL: URL(string: "http://127.0.0.1:1/runs/x/mcp")!,
+                                           token: "token", permissionTier: .dangerFullAccess, askBeforeTools: true,
+                                           dshHome: URL(fileURLWithPath: "/tmp/dsh"), model: "provider/model", thinking: "high")
+    XCTAssertEqual(env["DSH_PERMISSION_MODE"], "danger-full-access")
+    XCTAssertEqual(env["DSH_APPROVAL"], "ask")
+    XCTAssertEqual(env["DSH_MODEL"], "provider/model")
+    XCTAssertEqual(env["DSH_THINKING"], "high")
+  }
+
+  func testDshProcessKeySeparatesWorkspaceWriteCwdsAndPinnedValues() throws {
+    var a = try makeTestRuntimeConfiguration(agent: .dsh)
+    a.cwd = URL(fileURLWithPath: "/tmp/project-a")
+    a.permissionTier = .workspaceWrite
+    var b = a
+    b.cwd = URL(fileURLWithPath: "/tmp/project-b")
+    XCTAssertNotEqual(DshAcpRuntime.stableKey(for: a), DshAcpRuntime.stableKey(for: b),
+                      "workspace-write chats with different cwd never share one process")
+    var c = a
+    c.model = "provider/model"
+    XCTAssertNotEqual(DshAcpRuntime.stableKey(for: a), DshAcpRuntime.stableKey(for: c))
+    var d = a
+    d.askBeforeTools = false
+    XCTAssertNotEqual(DshAcpRuntime.stableKey(for: a), DshAcpRuntime.stableKey(for: d))
+    var e = a
+    e.permissionTier = .readOnly
+    XCTAssertNotEqual(DshAcpRuntime.stableKey(for: a), DshAcpRuntime.stableKey(for: e))
+  }
+
+  func testPiBridgeGatesEveryToolAndHonorsAskSetting() {
+    XCTAssertTrue(PiBridgeExtension.source.contains("Gate every tool"))
+    XCTAssertFalse(PiBridgeExtension.source.contains("startsWith('mcp__dew__')"), "browser tools are not the only gated tools")
+    let off = LocalAgentEnvironment.forRun(kind: .pi, login: ["PATH": "/usr/bin"], runID: UUID(),
+                                           endpointURL: URL(string: "http://127.0.0.1:1/runs/x/mcp")!,
+                                           token: "token", permissionTier: .workspaceWrite, askBeforeTools: false,
+                                           dshHome: URL(fileURLWithPath: "/tmp/dsh"))
+    XCTAssertEqual(off["DEW_PI_APPROVAL"], "allow")
+  }
+
 }

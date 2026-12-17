@@ -158,7 +158,9 @@ extension BrowserLibrary {
   public func removeAgentThread(_ id: UUID, retire: Bool = true) {
     guard let i = agentThreads.firstIndex(where: { $0.id == id }) else { return }
     let thread = agentThreads[i]
-    if retire, thread.isRemote || thread.sourceIsPrivate == false || agentThreadSyncs(thread) { retireAgentThread(id) }
+    if retire, thread.kind != .local, thread.isRemote || thread.sourceIsPrivate == false || agentThreadSyncs(thread) {
+      retireAgentThread(id)
+    }
     agentThreads.remove(at: i)
     dropAgentThreadEvents(id)
     changeLog.touchAgentThread(id)

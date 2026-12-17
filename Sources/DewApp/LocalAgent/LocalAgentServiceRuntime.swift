@@ -105,7 +105,7 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
   }
 
   func resolveApproval(threadID: UUID, requestID: UUID, decision: LocalAgentApprovalDecision) {
-    guard let current = activeRuns[threadID],
+    guard let current = activeRuns[threadID], !current.settled,
           let wireID = current.approvalIDs.removeValue(forKey: requestID) else { return }
     let mapped = decision.inAppDecision
     Task { @MainActor [weak self] in
@@ -204,20 +204,22 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
     case .approvalRequested(let req):
       let approvalID = UUID()
       bridge.approvalIDs[approvalID] = req.id
+      let toolName = req.toolName ?? req.title
       let uiReq = LocalAgentApprovalRequest(
         id: approvalID,
         runID: runID,
-        kind: Self.approvalKind(for: req),
+        kind: Self.approvalKind(toolName: toolName, fallback: req.title),
         title: req.title,
         detail: req.message ?? "",
         lines: [],
-        toolName: req.title,
+        toolName: toolName,
+        actionIdentity: req.actionIdentity,
         allowsChatScope: req.options.contains { $0.kind == .allowSession },
         allowsAlwaysScope: req.options.contains { $0.kind == .allowAlways }
       )
       bridge.onEvent(.approvalRequested(uiReq))
-    case .approvalResolved:
-      break
+    case .approvalResolved(let requestID, _):
+      bridge.approvalIDs = bridge.approvalIDs.filter { $0.value != requestID }
     case .usage:
       break
     case .error(let err):
@@ -227,6 +229,7 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
       break
     case .turnFinished(_, let stopReason, let errorText):
       bridge.settled = true
+      bridge.approvalIDs.removeAll()
       activeRuns.removeValue(forKey: threadID)
       if stopReason == .failed, !bridge.emittedError {
         let msg = errorText ?? "The local agent turn failed."
@@ -237,6 +240,7 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
     case .processExited(let exitCode, _):
       guard !bridge.settled else { return }
       bridge.settled = true
+      bridge.approvalIDs.removeAll()
       activeRuns.removeValue(forKey: threadID)
       let suffix = exitCode.map { " (exit code \($0))" } ?? ""
       bridge.onEvent(.error(runID: runID, message: "The local agent exited\(suffix).", recoverable: true,
@@ -276,8 +280,8 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
     return URL(string: raw)
   }
 
-  private static func approvalKind(for req: LocalApprovalRequest) -> LocalAgentApprovalKind {
-    let lower = req.title.lowercased()
+  private static func approvalKind(toolName: String, fallback: String) -> LocalAgentApprovalKind {
+    let lower = (toolName + " " + fallback).lowercased()
     if lower.contains("bash") || lower.contains("command") || lower.contains("shell") { return .command }
     if lower.contains("edit") || lower.contains("write") { return .fileEdit }
     return .tool

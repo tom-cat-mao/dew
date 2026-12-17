@@ -198,5 +198,92 @@ extension UISuites {
                    "LocalAgentChatPanel exposes dewAgent.chat.close")
       }
     }
+
+    s.test("local agent: defaults, switch, corrupt read-only, delete cleanup and nonlocal isolation",
+           timeout: 30, requires: [.shellDriver]) { ctx in
+      let _ = try await ctx.shell()
+      let app = try ctx.unwrap((NSApp.delegate as? AppDelegate)?.appState, "app state")
+      let store = LocalAgentStore.forApp(app)
+      let fake = FakeLocalAgentRuntime()
+      let previousRuntime = store.runtime
+      store.connectRuntime(fake)
+      let service = try ctx.unwrap(app.services.localAgents, "local agent service")
+      let prefs = service.preferences
+      let oldEnabled = prefs.isEnabled
+      let oldAgent = prefs.defaultAgent
+      let oldThinking = prefs.thinking
+      let oldFileAccess = prefs.fileAccess
+      let oldFolder = prefs.workingFolderPath
+      ctx.onCleanup {
+        store.connectRuntime(previousRuntime)
+        prefs.isEnabled = oldEnabled
+        prefs.defaultAgent = oldAgent
+        prefs.thinking = oldThinking
+        prefs.fileAccess = oldFileAccess
+        prefs.workingFolderPath = oldFolder
+      }
+
+      let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dew-local-e2e-\(UUID().uuidString)")
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      ctx.onCleanup { try? FileManager.default.removeItem(at: folder) }
+      prefs.defaultAgent = .dsh
+      prefs.thinking = "high"
+      prefs.fileAccess = .workspaceWrite
+      prefs.workingFolderPath = folder.path
+      let created = store.createNewThread(in: app, surface: .hub, agent: nil, openInHub: false)
+      ctx.onCleanup {
+        store.disposeThread(created.id)
+        app.actions.deleteAgentThread(created.id)
+      }
+      let meta = store.transcript(for: created.id).meta
+      ctx.expectEqual(meta.agent, .dsh, "default agent preference applies")
+      ctx.expectEqual(meta.thinking, .high, "default thinking preference applies")
+      ctx.expectEqual(meta.fileAccess, .workspace, "default file access preference applies")
+      ctx.expectEqual(meta.workingFolderPath, folder.path, "default working folder preference applies")
+
+      prefs.isEnabled = false
+      let countBefore = store.recentLocalThreads().count
+      LocalAgentHubIntegration.newHubChat(in: app)
+      ctx.expectEqual(store.recentLocalThreads().count, countBefore, "switch off prevents new local chats")
+      prefs.isEnabled = true
+
+      var corruptThread = AgentThread(kind: .local, agentName: "pi", title: "Corrupt", sourceWorkspaceID: nil,
+                                      sourceProfileID: nil, surface: .hub)
+      corruptThread.transcript = "{broken"
+      app.library.addAgentThread(corruptThread)
+      ctx.onCleanup {
+        store.disposeThread(corruptThread.id)
+        app.actions.deleteAgentThread(corruptThread.id)
+      }
+      _ = store.transcript(for: corruptThread.id)
+      store.send(threadID: corruptThread.id, text: "must not overwrite")
+      ctx.expectEqual(app.library.agentThread(corruptThread.id)?.transcript, "{broken",
+                      "corrupt transcript stays read-only without overwrite")
+
+      var nonlocal = AgentThread(kind: .dewAgent, agentName: AgentThread.ownAgentName, title: "Keep",
+                                 sourceWorkspaceID: nil, sourceProfileID: nil, surface: .hub)
+      nonlocal.transcript = "keep-me"
+      app.library.addAgentThread(nonlocal)
+      ctx.onCleanup { app.actions.deleteAgentThread(nonlocal.id) }
+      _ = store.transcript(for: nonlocal.id)
+      store.send(threadID: nonlocal.id, text: "must not touch")
+      if let kept = app.library.agentThread(nonlocal.id) {
+        ctx.expect(!store.isLocalThread(kept), "nonlocal thread is never treated as local")
+      }
+      ctx.expectEqual(app.library.agentThread(nonlocal.id)?.transcript, "keep-me",
+                      "local store never overwrites a nonlocal transcript")
+
+      let sessionFile = service.piSessionDirectory.appendingPathComponent("\(created.id.uuidString).jsonl")
+      try FileManager.default.createDirectory(at: service.piSessionDirectory, withIntermediateDirectories: true)
+      try Data("{}\n".utf8).write(to: sessionFile)
+      app.library.updateAgentThread(created.id) { $0.sessionID = sessionFile.path }
+      service.configureThread(created.id, agent: .pi, cwd: folder.path, fileAccess: .workspaceWrite)
+      app.actions.deleteAgentThread(created.id)
+      try await ctx.waitUntil("deletion removes local session data", timeout: 5) {
+        !FileManager.default.fileExists(atPath: sessionFile.path)
+      }
+      ctx.expect(!FileManager.default.fileExists(atPath: sessionFile.path),
+                 "deleting a local thread removes its saved pi session file")
+    }
   }
 }

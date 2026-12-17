@@ -248,13 +248,8 @@ final class AgentPermissions {
               thread: UUID? = nil, asksPerson: Bool = true, notice: (String) -> Void) async -> Outcome {
     // Off (a test run that lets agents in): a password manager's pages still ask.
     guard asks || AgentSite.isPasswordManager(site) else { return .allowed }
-    switch store.access(for: agent, site: site, kind: kind) {
-    case .allowed: return .allowed
-    case .allowedOnce(let id):
-      // An Allow once is for the agent's next command, not a read Dew makes by itself.
-      if !asksPerson { return .closed }
-      store.remove(id: id)
-      return .allowed
+    switch store.consumeAccess(for: agent, site: site, kind: kind) {
+    case .allowed, .allowedOnce: return .allowed
     case .denied: return .denied
     case .ask: if !asksPerson { return .closed }
     }

@@ -8,6 +8,12 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
   public static let maxEncodedBytes = 4 * 1024 * 1024
   public static let maxToolPreviewCharacters = 8 * 1024
   public static let maxReasoningCharacters = 32 * 1024
+  public static let maxTextCharacters = 64 * 1024
+  public static let maxQuestionCharacters = 32 * 1024
+  public static let maxFieldCharacters = 8 * 1024
+  public static let maxToolInputCharacters = 8 * 1024
+  public static let maxPathCharacters = 4 * 1024
+  public static let maxShortFieldCharacters = 512
 
   public struct Meta: Codable, Equatable, Sendable {
     public var agent: InAppAgentKind
@@ -281,9 +287,9 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
     return turns.count - 1
   }
 
-  /// Applies one normalized runtime event to the latest turn. The app calls `beginTurn` before sending its prompt, with
-  /// the same `turnID`; events for other turns are ignored.
-  public mutating func apply(_ event: LocalAgentEvent) {
+  /// Applies one normalized runtime event. `turnID` pins content, tool, usage and error events to that turn so a
+  /// queued or late event can never mutate another turn's transcript.
+  public mutating func apply(_ event: LocalAgentEvent, turnID: UUID? = nil) {
     switch event {
     case .state, .notice, .configOptionsChanged, .processExited, .approvalRequested, .approvalResolved:
       break
@@ -295,26 +301,27 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
       meta.fileAccess = session.permissionTier ?? meta.fileAccess
       meta.sessionId = session.identifier ?? meta.sessionId
       meta.updatedAt = Date()
-    case .turnStarted(let turnID):
-      let index = ensureTurn(turnID)
+    case .turnStarted(let id):
+      let index = ensureTurn(id)
       turns[index].answer.status = .streaming
     case .textDelta(let text):
-      appendText(text)
+      appendText(text, turnID: turnID)
     case .reasoningDelta(let text):
-      appendReasoning(text)
+      appendReasoning(text, turnID: turnID)
     case .toolStarted(let call):
-      upsertTool(call)
+      upsertTool(call, turnID: turnID)
     case .toolUpdated(let call), .toolFinished(let call):
-      upsertTool(call)
+      upsertTool(call, turnID: turnID)
     case .usage(let usage):
-      let index = ensureCurrent()
+      let index = targetIndex(for: turnID)
       turns[index].answer.usage = usage
     case .error(let error):
-      let index = ensureCurrent()
+      let index = targetIndex(for: turnID)
       turns[index].answer.blocks.append(.error(ErrorBlock(message: error.message, retryable: error.retryable, code: error.code)))
       turns[index].answer.error = error.message
-    case .turnFinished(let turnID, let stopReason, let errorMessage):
-      let index = ensureTurn(turnID)
+      meta.updatedAt = Date()
+    case .turnFinished(let id, let stopReason, let errorMessage):
+      let index = ensureTurn(id)
       if let errorMessage, !errorMessage.isEmpty {
         turns[index].answer.error = errorMessage
         turns[index].answer.blocks.append(.error(ErrorBlock(message: errorMessage, retryable: stopReason == .failed)))
@@ -330,13 +337,13 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
     // Approval and ask blocks are appended by the app/runtime adapters directly (they need request metadata).
   }
 
-  public mutating func applyApprovalRequest(_ request: LocalApprovalRequest) {
+  public mutating func applyApprovalRequest(_ request: LocalApprovalRequest, turnID: UUID? = nil) {
     let block = ApprovalBlock(requestID: request.id, toolCallID: request.toolCallID, title: request.title,
                               message: request.message)
-    let index = ensureCurrent()
+    let index = targetIndex(for: turnID)
     turns[index].answer.blocks.append(.approval(block))
     if let toolCallID = request.toolCallID {
-      updateTool(toolCallID) { $0.status = .awaitingApproval }
+      updateTool(toolCallID, in: index) { $0.status = .awaitingApproval }
     }
     meta.updatedAt = Date()
   }
@@ -351,7 +358,7 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
         approval.answeredByPerson = true
         turns[turnIndex].answer.blocks[blockIndex] = .approval(approval)
         if let toolCallID = approval.toolCallID {
-          updateTool(toolCallID) { tool in
+          updateTool(toolCallID, in: turnIndex) { tool in
             if tool.status == .awaitingApproval { tool.status = decision.allows ? .running : .canceled }
           }
         }
@@ -408,11 +415,29 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
     if let turnID, let index = turns.lastIndex(where: { $0.answer.turnID == turnID || $0.id == turnID }) {
       return index
     }
-    if turns.isEmpty || turns[turns.count - 1].answer.status != .streaming {
-      turns.append(Turn(id: turnID ?? UUID(), question: Question(text: ""),
+    if let turnID {
+      turns.append(Turn(id: turnID, question: Question(text: ""),
                         answer: Answer(status: .streaming, blocks: [], turnID: turnID)))
+      return turns.count - 1
     }
+    if let index = turns.lastIndex(where: { $0.answer.status == .streaming }) { return index }
+    turns.append(Turn(question: Question(text: ""), answer: Answer(status: .streaming)))
     return turns.count - 1
+  }
+
+  private mutating func targetIndex(for turnID: UUID?) -> Int {
+    if let turnID, let index = turns.lastIndex(where: { $0.answer.turnID == turnID || $0.id == turnID }) {
+      return index
+    }
+    if let turnID {
+      turns.append(Turn(id: turnID, question: Question(text: ""),
+                        answer: Answer(status: .streaming, blocks: [], turnID: turnID)))
+      return turns.count - 1
+    }
+    if let index = turns.lastIndex(where: { $0.answer.status == .streaming }) { return index }
+    if !turns.isEmpty { return turns.count - 1 }
+    turns.append(Turn(question: Question(text: ""), answer: Answer(status: .streaming)))
+    return 0
   }
 
   private mutating func ensureCurrent() -> Int {
@@ -430,49 +455,65 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
     meta.updatedAt = Date()
   }
 
-  private mutating func appendText(_ text: String) {
+  private mutating func appendText(_ text: String, turnID: UUID? = nil) {
     guard !text.isEmpty else { return }
-    mutateCurrent { turn in
-      if let last = turn.answer.blocks.indices.last, case .text(let id, let existing) = turn.answer.blocks[last] {
-        turn.answer.blocks[last] = .text(id: id, text: existing + text)
-      } else {
-        turn.answer.blocks.append(.text(id: UUID(), text: text))
-      }
+    let index = targetIndex(for: turnID)
+    var turn = turns[index]
+    if let last = turn.answer.blocks.indices.last, case .text(let id, let existing) = turn.answer.blocks[last] {
+      turn.answer.blocks[last] = .text(id: id, text: existing + text)
+    } else {
+      turn.answer.blocks.append(.text(id: UUID(), text: text))
     }
+    turns[index] = turn
+    meta.updatedAt = Date()
   }
 
-  private mutating func appendReasoning(_ text: String) {
+  private mutating func appendReasoning(_ text: String, turnID: UUID? = nil) {
     guard !text.isEmpty else { return }
-    mutateCurrent { turn in
-      if let last = turn.answer.blocks.indices.last, case .reasoning(let id, let existing) = turn.answer.blocks[last] {
-        turn.answer.blocks[last] = .reasoning(id: id, text: existing + text)
-      } else {
-        turn.answer.blocks.append(.reasoning(id: UUID(), text: text))
-      }
+    let index = targetIndex(for: turnID)
+    var turn = turns[index]
+    if let last = turn.answer.blocks.indices.last, case .reasoning(let id, let existing) = turn.answer.blocks[last] {
+      turn.answer.blocks[last] = .reasoning(id: id, text: existing + text)
+    } else {
+      turn.answer.blocks.append(.reasoning(id: UUID(), text: text))
     }
+    turns[index] = turn
+    meta.updatedAt = Date()
   }
 
-  private mutating func upsertTool(_ call: LocalToolCall) {
-    mutateCurrent { turn in
-      if let index = turn.answer.blocks.lastIndex(where: { block in
-        if case .tool(let tool) = block { return tool.toolCallID == call.toolCallID }
-        return false
-      }) {
-        var merged = ToolBlock(call)
-        if case .tool(let old) = turn.answer.blocks[index] {
-          if merged.input == nil { merged.input = old.input }
-          if merged.name.isEmpty { merged.name = old.name }
-          if merged.resultPreview == nil { merged.resultPreview = old.resultPreview }
-          if merged.images.isEmpty { merged.images = old.images }
-          if merged.isError == nil { merged.isError = old.isError }
-          if merged.durationMs == nil { merged.durationMs = old.durationMs }
-          if merged.status == .running, old.status == .completed || old.status == .failed { merged.status = old.status }
-        }
-        turn.answer.blocks[index] = .tool(merged)
-      } else {
-        turn.answer.blocks.append(.tool(ToolBlock(call)))
+  private mutating func upsertTool(_ call: LocalToolCall, turnID: UUID? = nil) {
+    let index = targetIndex(for: turnID)
+    var turn = turns[index]
+    if let blockIndex = turn.answer.blocks.lastIndex(where: { block in
+      if case .tool(let tool) = block { return tool.toolCallID == call.toolCallID }
+      return false
+    }) {
+      var merged = ToolBlock(call)
+      if case .tool(let old) = turn.answer.blocks[blockIndex] {
+        if merged.input == nil { merged.input = old.input }
+        if merged.name.isEmpty { merged.name = old.name }
+        if merged.resultPreview == nil { merged.resultPreview = old.resultPreview }
+        if merged.images.isEmpty { merged.images = old.images }
+        if merged.isError == nil { merged.isError = old.isError }
+        if merged.durationMs == nil { merged.durationMs = old.durationMs }
+        if merged.status == .running, old.status == .completed || old.status == .failed { merged.status = old.status }
       }
+      turn.answer.blocks[blockIndex] = .tool(merged)
+    } else {
+      turn.answer.blocks.append(.tool(ToolBlock(call)))
     }
+    turns[index] = turn
+    meta.updatedAt = Date()
+  }
+
+  private mutating func updateTool(_ toolCallID: String, in turnIndex: Int, _ change: (inout ToolBlock) -> Void) {
+    guard turns.indices.contains(turnIndex),
+          let blockIndex = turns[turnIndex].answer.blocks.lastIndex(where: { block in
+            if case .tool(let tool) = block { return tool.toolCallID == toolCallID }
+            return false
+          }), case .tool(var tool) = turns[turnIndex].answer.blocks[blockIndex] else { return }
+    change(&tool)
+    turns[turnIndex].answer.blocks[blockIndex] = .tool(tool)
   }
 
   private mutating func updateTool(_ toolCallID: String, _ change: (inout ToolBlock) -> Void) {
@@ -490,30 +531,10 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
 
   // MARK: Size limits and trimming
 
-  /// Sanitizes persisted blocks and trims old tool output/old turns so the encoded transcript fits `maxBytes`. Text
-  /// conversation of the most recent turns is kept; counters record what went.
+  /// Sanitizes persisted fields and trims old tool output/old turns so no large field can exceed its cap and the
+  /// encoded transcript fits `maxBytes`.
   public mutating func enforceLimits(maxBytes: Int = LocalChatTranscript.maxEncodedBytes) {
-    for turnIndex in turns.indices {
-      for blockIndex in turns[turnIndex].answer.blocks.indices {
-        switch turns[turnIndex].answer.blocks[blockIndex] {
-        case .tool(var tool):
-          if let preview = tool.resultPreview, preview.count > Self.maxToolPreviewCharacters {
-            tool.resultPreview = String(preview.prefix(Self.maxToolPreviewCharacters)) + "\n[trimmed]"
-            trimmed.toolResults += 1
-          }
-          for imageIndex in tool.images.indices {
-            tool.images[imageIndex].dataBase64 = nil
-          }
-          turns[turnIndex].answer.blocks[blockIndex] = .tool(tool)
-        case .reasoning(let id, let text) where text.count > Self.maxReasoningCharacters:
-          turns[turnIndex].answer.blocks[blockIndex] = .reasoning(
-            id: id, text: String(text.prefix(Self.maxReasoningCharacters)) + "\n[trimmed]")
-        default:
-          break
-        }
-      }
-    }
-    // First shed old tool result bodies (oldest first), keeping tool names/inputs/status useful.
+    normalizeFields()
     while encodedSize() > maxBytes {
       guard let target = oldestToolPreviewIndex() else { break }
       turns[target.turn].answer.blocks[target.block] = .tool({
@@ -526,13 +547,13 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
       }())
       trimmed.toolResults += 1
     }
-    // Then drop the oldest turns, always keeping the newest.
     while encodedSize() > maxBytes, turns.count > 1 {
       turns.removeFirst()
       trimmed.turns += 1
     }
-    // A single latest turn still too large: shed its tool previews/reasoning first, then cut long text blocks.
-    while encodedSize() > maxBytes {
+    var guardCount = 0
+    while encodedSize() > maxBytes, guardCount < 10_000 {
+      guardCount += 1
       if let target = oldestToolPreviewIndex() {
         if case .tool(var tool) = turns[target.turn].answer.blocks[target.block] {
           tool.resultPreview = nil
@@ -553,17 +574,203 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
         }
       }
       if let textIndex = longestBlockIndex(matching: { block in
-        if case .text(_, let text) = block, text.count > 64 { return text.count }
+        if case .text(_, let text) = block, text.count > 0 { return text.count }
         return nil
       }) {
-        if case .text(let id, let text) = turns[textIndex.turn].answer.blocks[textIndex.block] {
+        if case .text(let id, let text) = turns[textIndex.turn].answer.blocks[textIndex.block], text.count > 1 {
           let shortened = String(text.prefix(text.count / 2))
           turns[textIndex.turn].answer.blocks[textIndex.block] = .text(id: id, text: shortened)
           continue
         }
       }
+      if let turnIndex = turns.indices.max(by: { turns[$0].question.text.count < turns[$1].question.text.count }),
+         turns[turnIndex].question.text.count > 1 {
+        let text = turns[turnIndex].question.text
+        turns[turnIndex].question.text = String(text.prefix(text.count / 2))
+        continue
+      }
+      if let last = turns.indices.last, turns[last].answer.blocks.count > 1 {
+        turns[last].answer.blocks.removeFirst()
+        continue
+      }
+      if let last = turns.indices.last, halveBlockFields(turnIndex: last, blockIndex: 0) { continue }
+      if let last = turns.indices.last, turns[last].answer.blocks.count == 1, encodedSize() > maxBytes {
+        turns[last].answer.blocks.removeAll()
+        continue
+      }
+      if halveMetaFields() { continue }
+      if let last = turns.indices.last, !turns[last].question.attachments.isEmpty {
+        turns[last].question.attachments.removeFirst()
+        continue
+      }
+      if let last = turns.indices.last, turns[last].question.page != nil {
+        turns[last].question.page = nil
+        continue
+      }
       break
     }
+  }
+
+  private mutating func normalizeFields() {
+    meta.model = clipOptional(meta.model, max: 1024)
+    meta.thinking = clipOptional(meta.thinking, max: 1024)
+    meta.cwd = clipOptional(meta.cwd, max: Self.maxPathCharacters)
+    meta.sessionId = clipOptional(meta.sessionId, max: Self.maxPathCharacters)
+    if var session = meta.session {
+      session.cwd = clip(session.cwd, max: Self.maxPathCharacters)
+      session.model = session.model.map { clip($0, max: 1024) }
+      session.thinking = session.thinking.map { clip($0, max: 1024) }
+      session.piSessionFile = session.piSessionFile.map { clip($0, max: Self.maxPathCharacters) }
+      session.piSessionID = session.piSessionID.map { clip($0, max: Self.maxPathCharacters) }
+      session.dshSessionID = session.dshSessionID.map { clip($0, max: Self.maxPathCharacters) }
+      meta.session = session
+    }
+    for turnIndex in turns.indices {
+      var turn = turns[turnIndex]
+      turn.question.text = clip(turn.question.text, max: Self.maxQuestionCharacters)
+      if turn.question.page != nil {
+        var page = turn.question.page!
+        page.url = clip(page.url, max: Self.maxPathCharacters)
+        page.title = page.title.map { clip($0, max: 1024) }
+        turn.question.page = page
+      }
+      for attachIndex in turn.question.attachments.indices {
+        turn.question.attachments[attachIndex].name = clip(
+          turn.question.attachments[attachIndex].name, max: Self.maxShortFieldCharacters)
+        moveClip(&turn.question.attachments[attachIndex].path, max: Self.maxPathCharacters)
+        moveClip(&turn.question.attachments[attachIndex].mimeType, max: 256)
+      }
+      turn.answer.error = turn.answer.error.map { clip($0, max: Self.maxFieldCharacters) }
+      for blockIndex in turn.answer.blocks.indices {
+        switch turn.answer.blocks[blockIndex] {
+        case .text(let id, let text):
+          turn.answer.blocks[blockIndex] = .text(id: id, text: clip(text, max: Self.maxTextCharacters))
+        case .reasoning(let id, let text):
+          turn.answer.blocks[blockIndex] = .reasoning(id: id, text: clip(text, max: Self.maxReasoningCharacters))
+        case .tool(var tool):
+          tool.toolCallID = clip(tool.toolCallID, max: Self.maxShortFieldCharacters)
+          tool.name = clip(tool.name, max: Self.maxShortFieldCharacters)
+          tool.input = clipJSON(tool.input, maxBytes: Self.maxToolInputCharacters)
+          if let preview = tool.resultPreview {
+            let clipped = clip(preview, max: Self.maxToolPreviewCharacters)
+            if clipped != preview { trimmed.toolResults += 1 }
+            tool.resultPreview = clipped
+          }
+          for imageIndex in tool.images.indices {
+            tool.images[imageIndex].dataBase64 = nil
+            tool.images[imageIndex].mimeType = clip(tool.images[imageIndex].mimeType, max: 256)
+            moveClip(&tool.images[imageIndex].path, max: Self.maxPathCharacters)
+          }
+          turn.answer.blocks[blockIndex] = .tool(tool)
+        case .approval(var approval):
+          approval.requestID = clip(approval.requestID, max: Self.maxShortFieldCharacters)
+          approval.toolCallID = approval.toolCallID.map { clip($0, max: Self.maxShortFieldCharacters) }
+          approval.title = clip(approval.title, max: 1024)
+          approval.message = approval.message.map { clip($0, max: Self.maxFieldCharacters) }
+          turn.answer.blocks[blockIndex] = .approval(approval)
+        case .ask(var ask):
+          ask.requestID = clip(ask.requestID, max: Self.maxShortFieldCharacters)
+          ask.question = clip(ask.question, max: Self.maxFieldCharacters)
+          ask.answer = ask.answer.map { clip($0, max: Self.maxFieldCharacters) }
+          turn.answer.blocks[blockIndex] = .ask(ask)
+        case .error(var error):
+          error.message = clip(error.message, max: Self.maxFieldCharacters)
+          error.code = error.code.map { clip($0, max: 256) }
+          turn.answer.blocks[blockIndex] = .error(error)
+        }
+      }
+      turns[turnIndex] = turn
+    }
+  }
+
+  private func moveClip(_ value: inout String?, max: Int) {
+    if let text = value { value = clip(text, max: max) }
+  }
+
+  private func clipOptional(_ text: String?, max: Int) -> String? {
+    text.map { clip($0, max: max) }
+  }
+
+  private func clip(_ text: String, max: Int) -> String {
+    guard text.count > max else { return text }
+    return String(text.prefix(max)) + "\n[trimmed]"
+  }
+
+  private func clipJSON(_ value: JSONValue?, maxBytes: Int) -> JSONValue? {
+    guard let value else { return nil }
+    let data = value.encodedLine()
+    guard data.count > maxBytes else { return value }
+    let prefix = String(decoding: data.prefix(maxBytes), as: UTF8.self)
+    return .string(prefix + "\n[trimmed]")
+  }
+
+  private mutating func halveBlockFields(turnIndex: Int, blockIndex: Int) -> Bool {
+    guard turns.indices.contains(turnIndex),
+          turns[turnIndex].answer.blocks.indices.contains(blockIndex) else { return false }
+    func half(_ text: String) -> String {
+      guard text.count > 1 else { return text }
+      return String(text.prefix(text.count / 2))
+    }
+    switch turns[turnIndex].answer.blocks[blockIndex] {
+    case .text(let id, let text):
+      guard text.count > 1 else { return false }
+      turns[turnIndex].answer.blocks[blockIndex] = .text(id: id, text: half(text))
+      return true
+    case .reasoning(let id, let text):
+      guard text.count > 1 else { return false }
+      turns[turnIndex].answer.blocks[blockIndex] = .reasoning(id: id, text: half(text))
+      return true
+    case .tool(var tool):
+      if let preview = tool.resultPreview, preview.count > 1 {
+        tool.resultPreview = half(preview); turns[turnIndex].answer.blocks[blockIndex] = .tool(tool); return true
+      }
+      if case .string(let input)? = tool.input, input.count > 1 {
+        tool.input = .string(half(input)); turns[turnIndex].answer.blocks[blockIndex] = .tool(tool); return true
+      }
+      if tool.name.count > 1 {
+        tool.name = half(tool.name); turns[turnIndex].answer.blocks[blockIndex] = .tool(tool); return true
+      }
+      return false
+    case .approval(var approval):
+      if let message = approval.message, message.count > 1 {
+        approval.message = half(message); turns[turnIndex].answer.blocks[blockIndex] = .approval(approval); return true
+      }
+      if approval.title.count > 1 {
+        approval.title = half(approval.title); turns[turnIndex].answer.blocks[blockIndex] = .approval(approval); return true
+      }
+      return false
+    case .ask(var ask):
+      if let answer = ask.answer, answer.count > 1 {
+        ask.answer = half(answer); turns[turnIndex].answer.blocks[blockIndex] = .ask(ask); return true
+      }
+      if ask.question.count > 1 {
+        ask.question = half(ask.question); turns[turnIndex].answer.blocks[blockIndex] = .ask(ask); return true
+      }
+      return false
+    case .error(var error):
+      guard error.message.count > 1 else { return false }
+      error.message = half(error.message); turns[turnIndex].answer.blocks[blockIndex] = .error(error); return true
+    }
+  }
+
+  private mutating func halveMetaFields() -> Bool {
+    func half(_ text: String) -> String {
+      guard text.count > 1 else { return text }
+      return String(text.prefix(text.count / 2))
+    }
+    if let model = meta.model, model.count > 1 { meta.model = half(model); return true }
+    if let thinking = meta.thinking, thinking.count > 1 { meta.thinking = half(thinking); return true }
+    if let cwd = meta.cwd, cwd.count > 1 { meta.cwd = half(cwd); return true }
+    if let sessionId = meta.sessionId, sessionId.count > 1 { meta.sessionId = half(sessionId); return true }
+    if var session = meta.session {
+      if session.cwd.count > 1 { session.cwd = half(session.cwd); meta.session = session; return true }
+      if let file = session.piSessionFile, file.count > 1 { session.piSessionFile = half(file); meta.session = session; return true }
+      if let id = session.piSessionID, id.count > 1 { session.piSessionID = half(id); meta.session = session; return true }
+      if let id = session.dshSessionID, id.count > 1 { session.dshSessionID = half(id); meta.session = session; return true }
+      if let model = session.model, model.count > 1 { session.model = half(model); meta.session = session; return true }
+      if let thinking = session.thinking, thinking.count > 1 { session.thinking = half(thinking); meta.session = session; return true }
+    }
+    return false
   }
 
   private func oldestToolPreviewIndex() -> (turn: Int, block: Int)? {
@@ -588,6 +795,7 @@ public struct LocalChatTranscript: Codable, Equatable, Sendable {
     }
     return best.map { ($0.turn, $0.block) }
   }
+
 }
 
 /// A transcript block: text, reasoning, tool step, approval card, ask, or error. Encoded with a `kind` discriminator.

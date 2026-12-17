@@ -91,4 +91,41 @@ final class InAppAgentModelsTests: XCTestCase {
     XCTAssertTrue(thread.isUnstartedHubChat)
     XCTAssertEqual(thread.displayTitle, "pi")
   }
+  func testChatScopedGrantKeepsAlwaysAndRunRemovalAndConsumeOnce() {
+    let session = AgentSession(pid: 900, started: 9)
+    var alive = true
+    let store = AgentGrantStore(file: nil, isAlive: { _ in true }, isRunAlive: { _ in alive })
+    let runA = UUID().uuidString
+    let runB = UUID().uuidString
+    let agentA = AgentIdentity.inApp(kind: .dsh, session: session, run: runA)
+    let agentB = AgentIdentity.inApp(kind: .dsh, session: session, run: runB)
+    store.record(AgentGrant(agentKey: agentA.key, agentName: "dsh", site: "example.com", scope: .always,
+                            allowed: true), session: session)
+    store.record(AgentGrant(agentKey: agentA.key, agentName: "dsh", site: "example.com",
+                            scope: .session(session), allowed: false, run: runA), session: session)
+    XCTAssertEqual(store.access(for: agentA, site: "example.com"), .denied)
+    XCTAssertEqual(store.access(for: agentB, site: "example.com"), .allowed,
+                   "a chat-scoped deny must not delete the agent-wide Always answer")
+    XCTAssertEqual(store.grants.filter { $0.scope == .always }.count, 1)
+    store.record(AgentGrant(agentKey: agentA.key, agentName: "dsh", site: "site.example",
+                            scope: .session(session), allowed: true, run: runA), session: session)
+    store.remove(run: runA)
+    XCTAssertEqual(store.access(for: agentA, site: "site.example"), .ask)
+    XCTAssertEqual(store.access(for: agentB, site: "site.example"), .ask)
+    XCTAssertEqual(store.access(for: agentB, site: "example.com"), .allowed)
+
+    let now = Date()
+    store.record(AgentGrant(agentKey: agentA.key, agentName: "dsh", site: "once.example",
+                            scope: .once(session, until: now.addingTimeInterval(600)), allowed: true, run: runA),
+                 session: session)
+    guard case .allowedOnce = store.consumeAccess(for: agentA, site: "once.example") else {
+      return XCTFail("first consume uses the late once answer")
+    }
+    XCTAssertEqual(store.consumeAccess(for: agentA, site: "once.example"), .ask,
+                   "the second concurrent/next consume must not get the same once answer")
+    alive = false
+    _ = store.access(for: agentB, site: "example.com")
+    XCTAssertFalse(store.grants.contains { $0.run == runA }, "chat-scoped answers go with their run")
+  }
+
 }

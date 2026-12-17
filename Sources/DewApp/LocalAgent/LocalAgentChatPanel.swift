@@ -88,6 +88,7 @@ final class LocalAgentChatPanel: NSView {
   }
 
   private func startNewChat() {
+    if let preferences = app.services.localAgents?.preferences, !preferences.isEnabled { return }
     let created = store.createNewThread(in: app, surface: .panel, openInHub: false)
     switchToThread(created.id)
   }

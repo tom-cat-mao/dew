@@ -63,10 +63,9 @@ public final class LocalAgentPreferences {
     }
   }
 
-  /// Follows the person's dsh configuration by default (currently its web profile's full-access preset), and can be
-  /// lowered here.
+  /// Working folder by default: a missing or unreadable setting never silently grants full access.
   public var fileAccess: LocalAgentPermissionTier {
-    get { defaults.string(forKey: Keys.fileAccess).flatMap(LocalAgentPermissionTier.init(rawValue:)) ?? .dangerFullAccess }
+    get { defaults.string(forKey: Keys.fileAccess).flatMap(LocalAgentPermissionTier.init(rawValue:)) ?? .workspaceWrite }
     set { defaults.set(newValue.rawValue, forKey: Keys.fileAccess) }
   }
 
@@ -259,7 +258,7 @@ public enum LocalAgentEnvironment {
   /// and appears only in the child's environment.
   public static func forRun(kind: InAppAgentKind, login: [String: String]?, runID: UUID, endpointURL: URL, token: String,
                             permissionTier: LocalAgentPermissionTier, askBeforeTools: Bool,
-                            dshHome: URL) -> [String: String] {
+                            dshHome: URL, model: String? = nil, thinking: String? = nil) -> [String: String] {
     var env = base(login: login)
     env.removeValue(forKey: "DEW_SESSION")
     env["DEW_RUN_ID"] = runID.uuidString
@@ -273,6 +272,9 @@ public enum LocalAgentEnvironment {
     case .dsh:
       env["DSH_HOME"] = dshHome.path
       env["DSH_PERMISSION_MODE"] = permissionTier.dshPermissionMode
+      env["DSH_APPROVAL"] = askBeforeTools ? "ask" : "never"
+      if let model, !model.isEmpty { env["DSH_MODEL"] = model }
+      if let thinking, !thinking.isEmpty { env["DSH_THINKING"] = thinking }
       env["DSH_TELEMETRY_MODE"] = env["DSH_TELEMETRY_MODE"] ?? "DISABLED"
     }
     return env
@@ -368,8 +370,8 @@ public enum PiBridgeExtension {
     }
     const policy = env.DEW_PI_APPROVAL || 'ask';
     pi.on('tool_call', async (event, ctx) => {
-      // Only Dew's browser tools are gated here; pi's own tools follow the person's pi configuration.
-      if (typeof event.toolName !== 'string' || !event.toolName.startsWith('mcp__dew__')) return undefined;
+      // Gate every tool, pi's own tools as well as mcp__dew__ browser tools, unless the person explicitly turned asking off.
+      if (typeof event.toolName !== 'string' || !event.toolName) return undefined;
       if (policy === 'allow') return undefined;
       if (policy === 'deny') return { block: true, reason: 'Dew denied this tool call' };
       const details = JSON.stringify({
@@ -394,53 +396,75 @@ public enum PiBridgeExtension {
   }
 }
 
-/// Builds the dsh overlay Dew passes last, so a profile/home patch can never silently change the permission preset.
-/// Provider/model rows still come from the person's dsh config (or their explicit model selection); no credentials or
-/// model names are written here.
+/// Builds the dsh overlay Dew passes last, so a profile/home patch can never silently change the effective sandbox,
+/// approval, model or thinking. Provider credentials and model names still come from the user's dsh config unless the
+/// person explicitly selected a model for this chat.
 public enum DshAcpOverlay {
   public static let fileName = "dew-dsh-acp-overlay.yml"
 
-  private static func yaml(_ path: String) -> String {
-    "'" + path.replacingOccurrences(of: "'", with: "''") + "'"
+  private static func yaml(_ text: String) -> String {
+    "'" + text.replacingOccurrences(of: "'", with: "''") + "'"
   }
 
-  /// Pins the permission preset from `DSH_PERMISSION_MODE` and points dsh's own session logs, storage and attachments
-  /// at Dew's profile folder (`dshDataDirectory`) rather than the person's `~/.dsh` (credentials and provider patches
-  /// still come from the user's home).
-  public static func source(dshDataDirectory: URL) -> String {
+  private static func yamlPath(_ path: String) -> String {
+    yaml(path)
+  }
+
+  /// Pins the effective sandbox, approval, model/thinking and points dsh's own session logs, storage and attachments
+  /// at Dew's profile folder (`dshDataDirectory`) rather than the person's `~/.dsh`.
+  public static func source(dshDataDirectory: URL,
+                            permissionTier: LocalAgentPermissionTier = .workspaceWrite,
+                            askBeforeTools: Bool = true,
+                            model: String? = nil,
+                            thinking: String? = nil,
+                            cwd: URL? = nil) -> String {
     let root = dshDataDirectory.standardizedFileURL.path
     let sessions = (root as NSString).appendingPathComponent("sessions")
     let storages = (root as NSString).appendingPathComponent("storages")
     let attachmentsHome = (root as NSString).appendingPathComponent("home")
-    return """
-    # Written by Dew for each run. Pins the permission preset from DSH_PERMISSION_MODE and Dew's own session roots.
+    let approval = askBeforeTools ? "ask" : "never"
+    let preset = permissionTier.dshPermissionMode
+    var source = """
+    # Written by Dew for each run. Pins the permission preset, approval, model and Dew's own session roots.
     - id: permission
       config:
         presets:
           read-only:
             sandbox: read-only
-            approval: ask
+            approval: \(approval)
           workspace-write:
             sandbox: workspace-write
-            approval: ask
+            approval: \(approval)
           danger-full-access:
             sandbox: danger-full-access
-            approval: never
-        defaultPreset: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+            approval: \(approval)
+        defaultPreset: !!js process.env.DSH_PERMISSION_MODE ?? '\(preset)'
     - id: session-persistence-jsonl
       config:
-        root: \(yaml(sessions))
+        root: \(yamlPath(sessions))
     - id: storage-json
       config:
-        root: \(yaml(storages))
+        root: \(yamlPath(storages))
     - id: attachment-local
       config:
-        dshHome: \(yaml(attachmentsHome))
-    """ + "\n"
+        dshHome: \(yamlPath(attachmentsHome))
+    """
+    if model?.isEmpty == false || thinking?.isEmpty == false {
+      var lines = ["- id: model", "  config:"]
+      if let model, !model.isEmpty { lines.append("    default: \(yaml(model))") }
+      if let thinking, !thinking.isEmpty {
+        lines.append("    reasoningEffort: \(yaml(thinking))")
+        lines.append("    thinking: \(yaml(thinking))")
+      }
+      source += lines.joined(separator: "\n") + "\n"
+    }
+    return source + "\n"
   }
 
   public static func install(in stateDirectory: URL, dshDataDirectory: URL? = nil,
-                             fileManager: FileManager = .default) throws -> URL {
+                             permissionTier: LocalAgentPermissionTier = .workspaceWrite,
+                             askBeforeTools: Bool = true, model: String? = nil, thinking: String? = nil,
+                             cwd: URL? = nil, fileManager: FileManager = .default) throws -> URL {
     let root = (dshDataDirectory ?? stateDirectory.appendingPathComponent("dsh-data", isDirectory: true)).standardizedFileURL
     try fileManager.createDirectory(at: stateDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     for directory in [root, root.appendingPathComponent("sessions"), root.appendingPathComponent("storages"),
@@ -449,7 +473,9 @@ public enum DshAcpOverlay {
       try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
     }
     let url = stateDirectory.appendingPathComponent(fileName)
-    try Data(source(dshDataDirectory: root).utf8).write(to: url, options: .atomic)
+    let text = source(dshDataDirectory: root, permissionTier: permissionTier, askBeforeTools: askBeforeTools,
+                      model: model, thinking: thinking, cwd: cwd)
+    try Data(text.utf8).write(to: url, options: .atomic)
     try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     return url
   }

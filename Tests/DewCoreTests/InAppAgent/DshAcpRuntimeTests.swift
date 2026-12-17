@@ -296,4 +296,186 @@ final class DshAcpRuntimeTests: XCTestCase {
     XCTAssertTrue(overlaySource.contains("/tmp/dew-dsh-data/sessions"))
     XCTAssertFalse(overlaySource.contains("deepseek"), "overlay has no hard-coded model")
   }
+  func testDshProcessStartIsSerializedAndInitializesOnce() async throws {
+    let transport = makeTransport()
+    let initializeCount = Counter()
+    transport.onWrite = { object in
+      guard let method = object["method"] as? String, let id = object["id"] else { return }
+      if method == "initialize" {
+        initializeCount.next()
+        let requestID = (id as? Int) ?? 0
+        Task {
+          try? await Task.sleep(for: .milliseconds(30))
+          transport.emit(["jsonrpc": "2.0", "id": requestID, "result": [
+            "protocolVersion": 1,
+            "agentCapabilities": ["sessionCapabilities": ["resume": [:]]],
+          ]])
+        }
+      }
+    }
+    let process = DshAcpProcess(configuration: DshAcpProcessConfiguration(
+      transport: LocalAgentTransportConfiguration(executable: URL(fileURLWithPath: "/usr/bin/env"), environment: [:]),
+      transportFactory: { _ in transport }))
+    async let first: Void = process.start()
+    async let second: Void = process.start()
+    _ = try await (first, second)
+    XCTAssertEqual(initializeCount.get(), 1, "concurrent starts share one initialize")
+    XCTAssertEqual(transport.written(method: "initialize").count, 1)
+  }
+
+  func testDshResumeApplyErrorDoesNotStartSilently() async throws {
+    let transport = makeTransport()
+    let order = LockedList()
+    transport.onWrite = { object in
+      guard let method = object["method"] as? String, let id = object["id"] else { return }
+      order.append(method)
+      switch method {
+      case "initialize":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": [
+          "protocolVersion": 1,
+          "agentCapabilities": ["sessionCapabilities": ["close": [:], "resume": [:]]],
+        ]])
+      case "session/resume":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": [
+          "sessionId": "old-session",
+          "configOptions": [[
+            "id": "model", "name": "Model", "currentValue": "other",
+            "options": [["value": "other", "name": "Other"]],
+          ]],
+        ]])
+      case "session/close":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": [:]])
+      case "session/new":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": ["sessionId": "unexpected", "configOptions": []]])
+      default:
+        break
+      }
+    }
+    let process = DshAcpProcess(configuration: DshAcpProcessConfiguration(
+      transport: LocalAgentTransportConfiguration(executable: URL(fileURLWithPath: "/usr/bin/env"), environment: [:]),
+      transportFactory: { _ in transport }))
+    let queue = LocalAgentEventQueue()
+    var config = try makeTestRuntimeConfiguration(agent: .dsh)
+    config.model = "wanted/model"
+    config.session = LocalAgentSessionRecord(agent: .dsh, cwd: config.cwd.path, permissionTier: .workspaceWrite,
+                                             dshSessionID: "old-session")
+    let runtime = DshAcpRuntime(configuration: config, process: process, eventQueue: queue)
+    do {
+      try await runtime.start()
+      XCTFail("unsupported model must fail the resume")
+    } catch let error as LocalAgentRuntimeError {
+      guard case .unsupported = error else { return XCTFail("expected unsupported, got \(error)") }
+    }
+    XCTAssertFalse(order.get().contains("session/new"), "a failed resume must not silently use another session")
+    XCTAssertTrue(order.get().contains("session/close"), "the attached resumed session is closed on apply failure")
+    let current = await runtime.currentSession()
+    XCTAssertNil(current?.dshSessionID)
+  }
+
+  func testDshCancelStopsQueuedPrompts() async throws {
+    let transport = makeTransport()
+    transport.onWrite = { object in
+      guard let method = object["method"] as? String, let id = object["id"] else { return }
+      switch method {
+      case "initialize":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": [
+          "protocolVersion": 1,
+          "agentCapabilities": ["mcpCapabilities": ["http": true], "promptCapabilities": ["image": false],
+                                "sessionCapabilities": ["close": [:]]],
+        ]])
+      case "session/new":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": ["sessionId": "sess-q", "configOptions": []]])
+      case "session/close":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": [:]])
+      default:
+        break
+      }
+    }
+    let process = DshAcpProcess(configuration: DshAcpProcessConfiguration(
+      transport: LocalAgentTransportConfiguration(executable: URL(fileURLWithPath: "/usr/bin/env"), environment: [:]),
+      transportFactory: { _ in transport }))
+    let queue = LocalAgentEventQueue()
+    let runtime = DshAcpRuntime(configuration: try makeTestRuntimeConfiguration(agent: .dsh), process: process, eventQueue: queue)
+    try await runtime.start()
+    _ = await collectEvents(queue, stop: { if case .state(.idle) = $0 { return true }; return false })
+    transport.clearWritten()
+    let turn1 = UUID()
+    let turn2 = UUID()
+    let promptTask = Task { try await runtime.send(LocalAgentPrompt(text: "first", turnID: turn1), behavior: .prompt) }
+    let promptWriteRaw = await transport.waitForWrite(method: "session/prompt")
+    let promptWrite = try XCTUnwrap(promptWriteRaw)
+    let promptID = try XCTUnwrap(promptWrite["id"] as? Int)
+    try await runtime.send(LocalAgentPrompt(text: "second", turnID: turn2), behavior: .prompt)
+    await runtime.cancel()
+    let events = await collectEvents(queue, stop: { event in
+      if case .turnFinished(let id, _, _) = event { return id == turn2 }
+      return false
+    })
+    XCTAssertTrue(events.contains {
+      if case .turnFinished(let id, let reason, _) = $0 { return id == turn2 && reason == .canceled }
+      return false
+    }, "\(events)")
+    transport.emit(["jsonrpc": "2.0", "id": promptID, "result": ["stopReason": "cancelled"]]) // lint: spelling-ok ACP wire value
+    try await promptTask.value
+    XCTAssertEqual(transport.written(method: "session/prompt").count, 1, "the queued prompt is never sent")
+  }
+
+  func testDshSelectsRequestedOptionAndBindsActionIdentity() async throws {
+    let transport = makeTransport()
+    transport.onWrite = { object in
+      guard let method = object["method"] as? String, let id = object["id"] else { return }
+      switch method {
+      case "initialize":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": [
+          "protocolVersion": 1,
+          "agentCapabilities": ["promptCapabilities": ["image": false], "sessionCapabilities": ["close": [:]]],
+        ]])
+      case "session/new":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": ["sessionId": "sess-opt", "configOptions": []]])
+      case "session/close":
+        transport.emit(["jsonrpc": "2.0", "id": id, "result": [:]])
+      default:
+        break
+      }
+    }
+    let process = DshAcpProcess(configuration: DshAcpProcessConfiguration(
+      transport: LocalAgentTransportConfiguration(executable: URL(fileURLWithPath: "/usr/bin/env"), environment: [:]),
+      transportFactory: { _ in transport }))
+    let queue = LocalAgentEventQueue()
+    let runtime = DshAcpRuntime(configuration: try makeTestRuntimeConfiguration(agent: .dsh), process: process, eventQueue: queue)
+    try await runtime.start()
+    _ = await collectEvents(queue, stop: { if case .state(.idle) = $0 { return true }; return false })
+    transport.clearWritten()
+    let promptTask = Task { try await runtime.send(LocalAgentPrompt(text: "run", turnID: UUID()), behavior: .prompt) }
+    let promptWriteRaw = await transport.waitForWrite(method: "session/prompt")
+    let promptWrite = try XCTUnwrap(promptWriteRaw)
+    let promptID = try XCTUnwrap(promptWrite["id"] as? Int)
+    transport.emit(["jsonrpc": "2.0", "method": "session/update", "params": [
+      "sessionId": "sess-opt",
+      "update": ["sessionUpdate": "tool_call", "toolCallId": "c1", "title": "bash", "status": "in_progress",
+                 "rawInput": ["command": "ls"]],
+    ]])
+    transport.emit(["jsonrpc": "2.0", "id": 11, "method": "session/request_permission", "params": [
+      "sessionId": "sess-opt",
+      "toolCall": ["toolCallId": "c1"],
+      "options": [["optionId": "always", "name": "Always allow", "kind": "allow_always"],
+                  ["optionId": "session", "name": "Allow session", "kind": "allow_session"],
+                  ["optionId": "once", "name": "Allow once", "kind": "allow_once"],
+                  ["optionId": "no", "name": "Reject", "kind": "reject_once"]],
+    ]])
+    let events = await collectEvents(queue, stop: { if case .approvalRequested = $0 { return true }; return false })
+    guard case .approvalRequested(let request)? = events.last(where: {
+      if case .approvalRequested = $0 { return true }; return false
+    }) else { return XCTFail("no request") }
+    XCTAssertEqual(request.toolName, "bash")
+    XCTAssertEqual(request.actionIdentity,
+                   LocalApprovalIdentity.make(toolName: "bash", input: ["command": "ls"]))
+    await runtime.respondToApproval(requestID: request.id, decision: .allowOnce)
+    let response = try XCTUnwrap(transport.written.first { ($0["id"] as? Int) == 11 })
+    let outcome = try XCTUnwrap((response["result"] as? [String: Any])?["outcome"] as? [String: Any])
+    XCTAssertEqual(outcome["optionId"] as? String, "once", "must pick allow_once, not the first option")
+    transport.emit(["jsonrpc": "2.0", "id": promptID, "result": ["stopReason": "end_turn"]])
+    try await promptTask.value
+  }
+
 }

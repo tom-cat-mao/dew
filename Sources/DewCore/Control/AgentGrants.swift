@@ -350,6 +350,9 @@ public final class AgentGrantStore {
   public func access(for agent: AgentIdentity, site: String, kind: AgentGrant.Kind = .control) -> AgentAccess {
     adoptLegacyAnswers(for: agent)
     let now = now()
+    let before = grants.count
+    grants.removeAll { !$0.isCurrent(now: now, isAlive: isAlive, isRunAlive: isRunAlive) }
+    if grants.count != before { save() }
     let noEverySite = AgentSite.isPasswordManager(site) || agent.isUnverifiedAgent
     let current = grants.filter {
       $0.applies(to: agent, site: site, kind: kind) && $0.isCurrent(now: now, isAlive: isAlive, isRunAlive: isRunAlive)
@@ -359,6 +362,27 @@ public final class AgentGrantStore {
     if current.contains(where: { $0.allowed && !Self.isOnce($0) }) { return .allowed }
     if let once = current.first(where: { $0.allowed && Self.isOnce($0) }) { return .allowedOnce(id: once.id) }
     return .ask
+  }
+
+  /// Same as `access`, but consumes a single-use late "Allow once" in the same synchronous step, so two concurrent
+  /// commands can never both use it.
+  public func consumeAccess(for agent: AgentIdentity, site: String, kind: AgentGrant.Kind = .control) -> AgentAccess {
+    let result = access(for: agent, site: site, kind: kind)
+    guard case .allowedOnce(let id) = result else { return result }
+    if let index = grants.firstIndex(where: { $0.id == id && $0.allowed && Self.isOnce($0) }) {
+      let removed = grants.remove(at: index)
+      save(withdrawing: removed.agentKey, site: removed.site)
+    }
+    return result
+  }
+
+  /// Removes every answer scoped to one local chat run (thread deleted or archived).
+  public func remove(run: String) {
+    let before = grants.count
+    grants.removeAll { $0.run == run }
+    let keptBefore = kept.count
+    kept.removeAll { $0["run"]?.string == run }
+    if grants.count != before || kept.count != keptBefore { save() }
   }
 
   /// The extensions among `ids` whose frames in a page (`ExtensionFrames`) this agent may use, where it may use the page:
@@ -374,7 +398,7 @@ public final class AgentGrantStore {
   public func record(_ grant: AgentGrant, session: AgentSession) {
     grants.removeAll {
       $0.agentKey == grant.agentKey && $0.target == grant.target
-        && (grant.run == nil || $0.run == grant.run || $0.run == nil)
+        && (grant.run == nil || $0.run == grant.run)
         && ($0.session == nil || $0.session == session)
     }
     if grant.everySite {

@@ -861,7 +861,8 @@ public struct LiveSyncApplier {
       }
       guard !retired.isEmpty else { return }
       library.takeRetiredAgentThreads(retired, sourcePrivate: sourcePrivate)
-      for id in retired.keys.sorted(by: { $0.uuidString < $1.uuidString }) where library.agentThread(id) != nil && !keptPrivate(id) {
+      for id in retired.keys.sorted(by: { $0.uuidString < $1.uuidString })
+        where library.agentThread(id)?.kind != .local && library.agentThread(id) != nil && !keptPrivate(id) {
         applier.deleteAgentThread(id)
         summary.deleted += 1
       }
@@ -882,7 +883,9 @@ public struct LiveSyncApplier {
       for (key, f) in upserts(LiveSyncRecords.agentThread) {
         guard let id = UUID(uuidString: key.id) else { fail(key); continue }
         if library.retiredAgentThreads[id] != nil { continue }
+        if f["kind"]?.string == AgentThread.Kind.local.rawValue { continue }
         if let kept = library.agentThread(id) {
+          if kept.kind == .local { continue }
           // This Mac's own thread archived or brought back on another Mac: through its archive here.
           if !kept.isRemote, let v = f["archived"] {
             let at = v.number.map(Date.init(timeIntervalSince1970:))
@@ -953,6 +956,7 @@ public struct LiveSyncApplier {
         guard let id = UUID(uuidString: key.id) else { fail(key); continue }
         let thread = f["thread"]?.uuid ?? library.agentThreadEvent(id)?.threadID
         if let thread, library.retiredAgentThreads[thread] != nil { continue }
+        if let thread, library.agentThread(thread)?.kind == .local { continue }
         if library.agentThreadEvent(id) != nil {
           library.updateAgentThreadEvent(id) { Self.applyEventFields(f, to: &$0) }
           summary.changed += 1
