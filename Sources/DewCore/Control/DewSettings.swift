@@ -255,6 +255,7 @@ public enum DewSettings {
     // Advanced
     .bool("unload-unused-pages", section: "Advanced", title: "Unload unused pages", .enableAutomaticPageSuspension),
     unloadAfter,
+    memoryProfile,
     askBeforeKeepLoaded,
     .bool("fade-unloaded-icons", section: "Advanced", title: "Fade icons of unloaded pages", .onlyColorLoadedTabIcons),
     highRefreshRate,
@@ -440,6 +441,35 @@ public enum DewSettings {
     setting.choiceAliases = unloadAfterAliases
     return setting
   }
+
+  /// Settings › Advanced "Memory profile" (`MemoryProfile`): automatic follows this Mac's memory; low memory and
+  /// balanced cap the budget and turn on per-window gating, idle suspension and same-origin renderer sharing. This
+  /// Mac's own, as Unload after is.
+  static var memoryProfile: DewSetting {
+    var setting = DewSetting("memory-profile", section: "Advanced", title: "Memory profile",
+                             kind: .choice(MemoryProfile.allCases.map(\.name)),
+                             keywords: "memory ram budget profile tier low saver balanced automatic",
+                             get: { $0.context.memoryProfile.name },
+                             set: { env, value in env.context.memoryProfile = MemoryProfile(name: value) ?? .automatic })
+    setting.choiceAliases = memoryProfileAliases
+    return setting
+  }
+
+  nonisolated static let memoryProfileAliases: [String: String] = {
+    var aliases: [String: String] = [:]
+    for profile in MemoryProfile.allCases {
+      for word in [profile.title.lowercased(), profile.name.lowercased()] where word != profile.name {
+        aliases[word] = profile.name
+      }
+    }
+    aliases["auto"] = "automatic"
+    aliases["low"] = "low-memory"
+    aliases["memory saver"] = "low-memory"
+    aliases["standard"] = "balanced"
+    aliases["off"] = "unrestricted"
+    aliases["large"] = "unrestricted"
+    return aliases
+  }()
 
   nonisolated static let unloadAfterAliases: [String: String] = {
     var aliases: [String: String] = [:]

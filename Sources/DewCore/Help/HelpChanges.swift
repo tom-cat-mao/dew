@@ -168,6 +168,8 @@ public struct HelpSettingChange: Codable, Equatable, Sendable {
       return AppIconChoice(rawValue: value)?.title ?? word(value)
     case "unload-after":
       return PageUnloadDelay(name: value)?.title ?? word(value)
+    case "memory-profile":
+      return MemoryProfile(name: value)?.title ?? word(value)
     case "new-page-position":
       return NewPagePosition(rawValue: value)?.title ?? word(value)
     case "favorite-rows":

@@ -58,6 +58,7 @@ public final class PreviewCommandContext: CommandContext {
   public var appIcon: AppIconChoice = .dew
   public var highRefreshRate: HighRefreshRate = .pluggedIn
   public var pageUnloadDelay: PageUnloadDelay = .standard
+  public var memoryProfile: MemoryProfile = .automatic
   public var newPagePosition: NewPagePosition = .top
   public var favoriteRows = BrowserLibrary.defaultFavoriteRows
   public var workspaceSwitchLanding: WorkspaceSwitchLanding = .lastVisited

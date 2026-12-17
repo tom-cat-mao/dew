@@ -130,6 +130,8 @@ public enum SettingsSearch {
     "unload-unused-pages": Extra(group: "Performance", keywords: "memory ram sleep tabs"),
     "unload-after": Extra(group: "Performance", subtitle: "How long a page you left stays loaded. Shorter saves memory.",
                           keywords: "memory ram sleep tabs free idle minutes hours timeout", revealedBy: "settings.unload-unused-pages"),
+    "memory-profile": Extra(group: "Performance", subtitle: "Automatic follows this Mac's memory. Lower profiles save more.",
+                            keywords: "memory ram budget profile tier low saver balanced automatic windows idle renderer"),
     "ask-before-keep-loaded": Extra(group: "Performance", subtitle: "Off once you choose Keep loaded and don't ask again.",
                                     keywords: "keep loaded warning ask again battery"),
     "fade-unloaded-icons": Extra(group: "Performance", keywords: "loaded"),

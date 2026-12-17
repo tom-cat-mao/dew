@@ -32,6 +32,16 @@ public final class Preferences {
   /// Settings › Advanced "Unload after": how long a page you left stays loaded before automatic suspension frees it
   /// (`PageUnloadDelay`; unless picked, 12 hours, or 1 hour on a Mac with 8 GB or less). This Mac's own, as the switch is.
   public var pageUnloadDelay: PageUnloadDelay { didSet { defaults.set(pageUnloadDelay.rawValue, forKey: Keys.pageUnloadDelay) } }
+  /// Settings › Advanced "Memory profile" (`MemoryProfile`): `automatic` keeps the system-derived policy. This Mac's
+  /// own, and existing windows pick a change up at once (`ResourceProfileCenter`).
+  public var memoryProfile: MemoryProfile {
+    didSet {
+      defaults.set(memoryProfile.rawValue, forKey: Keys.memoryProfile)
+      if oldValue != memoryProfile { onMemoryProfileChange?() }
+    }
+  }
+  /// Called after the memory profile changes, so the shared runtime and every open window apply it to existing pages.
+  @ObservationIgnored public var onMemoryProfileChange: (() -> Void)?
   /// Settings › Advanced "Ask before using Keep loaded": "Keep loaded" warns first (`BrowserActions.setKeepLoaded`);
   /// off once the person chooses "Keep loaded and don't ask again" in the warning's ⌄. This Mac's own, as the mark is.
   public var askBeforeKeepingLoaded: Bool { didSet { defaults.set(askBeforeKeepingLoaded, forKey: Keys.askBeforeKeepingLoaded) } }
@@ -458,6 +468,7 @@ public final class Preferences {
     onlyColorLoadedTabIcons = defaults.object(forKey: Keys.onlyColorLoadedTabIcons) as? Bool ?? true
     enableAutomaticPageSuspension = defaults.object(forKey: Keys.enableAutomaticPageSuspension) as? Bool ?? true
     pageUnloadDelay = (defaults.object(forKey: Keys.pageUnloadDelay) as? Int).map(PageUnloadDelay.init(nearest:)) ?? .standardOnThisMac
+    memoryProfile = defaults.string(forKey: Keys.memoryProfile).flatMap(MemoryProfile.init(rawValue:)) ?? .automatic
     askBeforeKeepingLoaded = defaults.object(forKey: Keys.askBeforeKeepingLoaded) as? Bool ?? true
     preloadTopSites = defaults.object(forKey: Keys.preloadTopSites) as? Bool ?? true
     addressBarInSidebar = defaults.bool(forKey: Keys.addressBarInSidebar)
@@ -643,6 +654,8 @@ public final class Preferences {
     public static let enableAutomaticPageSuspension = "enableAutomaticPageSuspension"
     /// "Unload after"'s seconds (`PageUnloadDelay`).
     public static let pageUnloadDelay = "pageUnloadDelay"
+    /// "Memory profile" (`MemoryProfile`'s raw value; default automatic).
+    public static let memoryProfile = "memoryProfile"
     public static let addressBarInSidebar = "addressBarInSidebar"
     public static let stoplightIsland = "stoplightIsland"
     public static let showURLInTitleBar = "showUrlInTitleBar"

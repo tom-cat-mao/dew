@@ -346,6 +346,9 @@ public protocol CommandContext: AnyObject {
   func setHighRefreshRate(_ mode: HighRefreshRate) -> Bool
   /// Settings › Advanced "Unload after" (`PageUnloadDelay`): how long a page you left stays loaded (this Mac's own).
   var pageUnloadDelay: PageUnloadDelay { get set }
+  /// Settings › Advanced "Memory profile" (`MemoryProfile`): automatic derives the budget from this Mac; explicit
+  /// profiles apply to existing windows at once.
+  var memoryProfile: MemoryProfile { get set }
   /// Settings › Pages & Links "Open new pages at" (`NewPagePosition`): top or bottom of the list.
   var newPagePosition: NewPagePosition { get set }
   /// "Favorite rows" (`Preferences.favoriteRows`): how many rows of favorites a set may fill. Only Dew Agent changes it.

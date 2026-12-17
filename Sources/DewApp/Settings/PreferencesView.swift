@@ -1222,6 +1222,14 @@ enum GeneralPreferences {
                                     selected: { PageUnloadDelay.allCases.firstIndex(of: current) ?? 0 },
                                     pick: { ctx.pageUnloadDelay = PageUnloadDelay.allCases[$0] }))
     }
+    // "Memory profile" (`MemoryProfile`): automatic keeps the system-derived policy; explicit profiles apply to open
+    // windows at once (`AppServices` updates the shared runtime).
+    let memoryProfile = { (current: MemoryProfile) in
+      Settings.Row(title: "Memory profile", subtitle: "Automatic follows this Mac's memory. Lower profiles save more.",
+                   control: .picker(id: "Memory profile", titles: MemoryProfile.allCases.map(\.title),
+                                    selected: { MemoryProfile.allCases.firstIndex(of: current) ?? 0 },
+                                    pick: { ctx.memoryProfile = MemoryProfile.allCases[$0] }))
+    }
     // Hindsight's group, in a build without AI (whose AI page has it).
     let hindsightState = HindsightSettingsState()
     weak var built: SettingsPage?
@@ -1241,6 +1249,7 @@ enum GeneralPreferences {
           Settings.Row(title: "Unload unused pages",
                            control: pref(.enableAutomaticPageSuspension)),
         ] + (ctx.boolPreference(.enableAutomaticPageSuspension) ? [unloadAfter(ctx.pageUnloadDelay)] : []) + [
+          memoryProfile(ctx.memoryProfile),
           // "Keep loaded"'s warning (`BrowserActions.setKeepLoaded`): the way back from its "Don't ask again". Off is the
           // person's alone: another agent's click leaves it on (`DewSettings.askBeforeKeepLoaded`).
           Settings.Row(title: "Ask before using Keep loaded", subtitle: "Off once you choose Keep loaded and don't ask again.",

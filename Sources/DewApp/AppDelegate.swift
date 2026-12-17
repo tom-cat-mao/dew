@@ -880,7 +880,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if services.windows.controller(of: app) == nil || app.deferMainPaneUntilExternalLink {
           let externalTab = precreatedExternalTab ?? app.library.allTabs.first { $0.liveState.cameFromOtherApp }
           let gate = ExternalLinkMainPaneGate(app: app, externalTab: externalTab, miniWindow: earlyExternalMiniWindow,
-                                              cap: 0.45, buildMainWindow: buildAndShowMainWindow) { [weak self] in
+                                              cap: FirstPageWaitBudget.launchLimited(0.45), buildMainWindow: buildAndShowMainWindow) { [weak self] in
             self?.externalLinkGate = nil
           }
           externalLinkGate = gate
@@ -978,7 +978,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         app.engine.startMessagePump()
         app.engine.pumpLaunchWork()
         let gate = RestoredTabChromeGate(app: app, primaryTab: primary, earlyWindow: early, clipView: clipView,
-                                         commands: commands, cap: 0.45,
+                                         commands: commands, cap: FirstPageWaitBudget.launchLimited(0.45),
                                          buildMainWindow: buildAndShowMainWindow) { [weak self] in
           self?.restoredTabGate = nil
         }
@@ -1057,7 +1057,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if deferAppStartForExternalLink, let app {
           let externalTab = precreatedExternalTab ?? app.library.allTabs.first { $0.liveState.cameFromOtherApp }
           let gate = ExternalLinkMainPaneGate(app: app, externalTab: externalTab, miniWindow: nil,
-                                              cap: 0.6, buildMainWindow: nil) { [weak self] in
+                                              cap: FirstPageWaitBudget.launchLimited(0.6), buildMainWindow: nil) { [weak self] in
             self?.externalLinkGate = nil
           }
           self.externalLinkGate = gate

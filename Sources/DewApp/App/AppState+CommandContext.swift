@@ -1017,6 +1017,11 @@ extension AppState: CommandContext {
     set { preferences.pageUnloadDelay = newValue }
   }
 
+  var memoryProfile: MemoryProfile {
+    get { preferences.memoryProfile }
+    set { preferences.memoryProfile = newValue }
+  }
+
   var newPagePosition: NewPagePosition {
     get { preferences.newPagePosition }
     set { preferences.newPagePosition = newValue }

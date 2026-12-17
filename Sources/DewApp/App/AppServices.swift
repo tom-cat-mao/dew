@@ -321,6 +321,20 @@ final class AppServices {
     downloads = DownloadsModel(scheduler: scheduler)
     LaunchMarks.mark("services.beforeWindows")
     windows = BrowserWindows(services: self)
+    runtime.windowCount = { [weak windows = self.windows] in max(1, windows?.open.count ?? 1) }
+    runtime.windowIDForTab = { [weak windows = self.windows] tab in
+      windows?.open.first { $0.panesWouldShow(tab) || $0.currentWorkspace?.tabs.contains(where: { $0 === tab }) == true }?.windowID
+    }
+    runtime.windowFootprints = { [weak self] in self?.lastWindowFootprints ?? [:] }
+    runtime.isAgentActiveOnPage = { tab in
+      (AgentPresence.shared.marks[tab.id]?.running ?? 0) > 0 || AgentPresence.shared.question(on: tab.id) != nil
+    }
+    let resourcePolicy = ResourceProfileCenter.policy(forMemory: ProcessInfo.processInfo.physicalMemory,
+                                                       profile: preferences.memoryProfile)
+    runtime.resourcePolicy = resourcePolicy
+    runtime.budgetGate = MemoryBudgetGate(appBudgetBytes: resourcePolicy.appBudgetBytes,
+                                          perWindowGatingEnabled: resourcePolicy.perWindowBudgetGating)
+    preferences.onMemoryProfileChange = { [weak self] in self?.applyResourcePolicy() }
     // A page's own profile changed (its menu, another Mac, the switch, a profile added or deleted): loaded pages move to
     // the cookie jar they belong in now.
     library.onPageProfilesChange = { [weak windows = self.windows] tabs in windows?.pageProfilesDidChange(tabs) }
@@ -542,13 +556,16 @@ final class AppServices {
     // Repeating work and watches nothing in the first picture reads: after it, in this order, at a launch.
     later("services.hindsight") { [weak self] in self?.hindsight?.start() }
     later("services.suspension") { [weak self] in self?.startSuspensionTimer() }
+    later("services.idleSuspension") { [weak self] in self?.startIdleSuspension() }
     // Developer mode's tools, when its switch is on (`DeveloperTools`); nothing otherwise.
     later("services.developer") { [weak self] in self?.developer.start() }
     // The recorder itself is made here: its `openedAt` is when this data opened (the report's log and which crash dumps
     // are this account's start there, and this run's span in the file), "Dew opened" leads this run's events, and its
     // watches (sleep, wake, heat, low power) miss nothing; only the file load waits.
     openFlightRecorder()
-    later("services.flightRecorder") { [weak self] in self?.startFlightRecorder() }
+    later("services.flightRecorder") { [weak self] in
+      self?.deferNonessentialStartup { [weak self] in self?.startFlightRecorder() }
+    }
     later("services.memoryWatch") { [weak self] in self?.startMemoryPressureWatch() }
     // Agents' 7-day sweep: after the first picture (so its toast has a window), whenever Dew
     // comes to the front, and at the next deadline.
@@ -599,13 +616,46 @@ final class AppServices {
     }
     // History index load and Lazy Search prewarm aren't needed for the window's first frame (`LaunchAfterShow.service`).
     later("services.historyIndex") { [weak self] in
-      guard let self, !self.stopped else { return }
-      self.historyIndexLoadTask = Task { @MainActor [weak self] in
+      self?.deferNonessentialStartup { [weak self] in
         guard let self, !self.stopped else { return }
-        await self.historyIndex.load(from: self.history)
-        guard !Task.isCancelled, !self.stopped else { return }
-        self.commandSystem?.prewarmLazySearch()
+        self.historyIndexLoadTask = Task { @MainActor [weak self] in
+          guard let self, !self.stopped else { return }
+          await self.historyIndex.load(from: self.history)
+          guard !Task.isCancelled, !self.stopped else { return }
+          self.commandSystem?.prewarmLazySearch()
+        }
       }
+    }
+  }
+
+  /// Starts nonessential startup work after the active memory profile's delay (`StartupDeferralPolicy`); the automatic
+  /// profile's delay is zero, so this runs at once as before.
+  private func deferNonessentialStartup(_ work: @escaping @MainActor () -> Void) {
+    let delay = StartupDeferralPolicy.policy(for: preferences.memoryProfile).nonessentialDelay
+    guard delay > 0 else { work(); return }
+    Task { @MainActor [weak self] in
+      do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+      guard let self, !self.stopped else { return }
+      work()
+    }
+  }
+
+  /// Applies the active memory profile to the shared runtime and existing windows (their policies read the runtime's
+  /// updated policy immediately; a changed profile also runs one suspension pass so already-open windows react).
+  private func applyResourcePolicy() {
+    let policy = ResourceProfileCenter.policy(forMemory: ProcessInfo.processInfo.physicalMemory, profile: preferences.memoryProfile)
+    runtime.resourcePolicy = policy
+    runtime.budgetGate = MemoryBudgetGate(appBudgetBytes: policy.appBudgetBytes,
+                                          perWindowGatingEnabled: policy.perWindowBudgetGating)
+    pressureMonitor?.update(budgetBytes: policy.appBudgetBytes, configuration: policy.pressure)
+    if windows != nil, !stopped {
+      if let threshold = policy.idleWindowSuspensionSeconds {
+        let processThreshold = policy.idleProcessSuspensionSeconds ?? threshold
+        idleSuspensionController.update(configuration: IdleSuspensionConfiguration(windowIdleThreshold: threshold,
+                                                                                  processIdleThreshold: processThreshold))
+        if idleSuspensionTimer == nil { startIdleSuspension() }
+      }
+      if preferences.enableAutomaticPageSuspension { runtime.runSuspensionPass() }
     }
   }
 
@@ -644,11 +694,18 @@ final class AppServices {
   private static var notedLaunch = false
   @ObservationIgnored private var healthObservers: [any NSObjectProtocol] = []
   @ObservationIgnored private var memoryPressureSource: DispatchSourceMemoryPressure?
+  @ObservationIgnored private var pressureMonitor: MemoryPressureMonitor?
+  @ObservationIgnored private var lastWindowFootprints: [UUID: UInt64] = [:]
   @ObservationIgnored private let connectivity = ConnectivityMonitor()
   @ObservationIgnored private var onScreenObservers: [any NSObjectProtocol] = []
   @ObservationIgnored private var activityMonitor: Any?
   @ObservationIgnored private var memoryBudgetTimer: Task<Void, Never>?
   @ObservationIgnored private var suspensionTimer: Task<Void, Never>?
+  @ObservationIgnored private var idleSuspensionTimer: Task<Void, Never>?
+  @ObservationIgnored private var idleSuspensionController = IdleSuspensionController()
+  @ObservationIgnored private var idleWindowActivity: [UUID: Date] = [:]
+  @ObservationIgnored private var idleInputMonitor: Any?
+  @ObservationIgnored private var idleObservers: [any NSObjectProtocol] = []
   /// Agents' next sweep (`sweepAgentThreads`), and Dew coming to the front's.
   @ObservationIgnored private var agentSweepTimer: Task<Void, Never>?
   @ObservationIgnored private var agentSweepObserver: (any NSObjectProtocol)?
@@ -671,6 +728,12 @@ final class AppServices {
     historyIndexLoadTask = nil
     memoryBudgetTimer?.cancel()
     suspensionTimer?.cancel()
+    idleSuspensionTimer?.cancel()
+    idleSuspensionTimer = nil
+    idleObservers.forEach(NotificationCenter.default.removeObserver)
+    idleObservers = []
+    if let idleInputMonitor { NSEvent.removeMonitor(idleInputMonitor) }
+    idleInputMonitor = nil
     agentSweepTimer?.cancel()
     agentSweepTimer = nil
     if let agentSweepObserver { NotificationCenter.default.removeObserver(agentSweepObserver) }
@@ -751,6 +814,8 @@ final class AppServices {
   /// the Mac's memory, 2.1 GB at 8 GB or less: `PressureRelief.budgetBytes`; checked every 30 s, off the main thread):
   /// `TabRuntime.relieveMemoryPressure`.
   private func startMemoryPressureWatch() {
+    let policy = runtime.resourcePolicy
+    pressureMonitor = MemoryPressureMonitor(budgetBytes: policy.appBudgetBytes, configuration: policy.pressure)
     let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
     source.setEventHandler { [weak self, weak source] in
       guard let event = source?.data else { return }
@@ -762,20 +827,34 @@ final class AppServices {
     memoryBudgetTimer = Task { @MainActor [weak self] in
       var firstTick = true
       while true {
+        let policy = self?.runtime.resourcePolicy ?? ResourceProfileCenter.policy()
         // The first periodic census: past the post-launch fresh-idle window (75 s, well before 2-min settled idle), or
         // 25 s on a Mac with 8 GB or less (`PressureRelief.firstCheckDelay`); macOS memory pressure notifications
-        // (`memoryPressureSource`) still fire immediately.
-        let delay = firstTick ? PressureRelief.firstCheckDelayOnThisMac : FlightRecorder.sampleInterval
+        // (`memoryPressureSource`) still fire immediately. An explicit memory profile may sample sooner.
+        let delay = firstTick ? policy.firstCheckDelay : max(5, policy.pressure.sampleInterval)
         firstTick = false
         do { try await Task.sleep(for: .seconds(delay)) } catch { return }
         guard let self else { return }
         // Off (`--no-flight-recorder`): as before the recorder, a census only for the memory budget.
-        guard FlightRecorder.isEnabled else {
-          await self.relieveMemoryPressure(.budget)
-          continue
+        let census: ProcessCensus
+        if FlightRecorder.isEnabled {
+          census = await self.recordHealth()
+        } else {
+          census = await Task.detached(priority: .utility) { ProcessCensus.current() }.value
         }
-        let census = await self.recordHealth()
-        if self.runtime.automaticPressureRelief { await self.runtime.relieveMemoryPressure(.budget, census: census) }
+        if self.runtime.resourcePolicy.perWindowBudgetGating {
+          self.lastWindowFootprints = await self.runtime.windowFootprints(census: census)
+        }
+        self.runtime.noteAppFootprint(census.footprintBytes, budget: self.runtime.resourcePolicy.appBudgetBytes)
+        guard self.runtime.automaticPressureRelief else { continue }
+        var monitor = self.pressureMonitor ?? MemoryPressureMonitor(budgetBytes: self.runtime.resourcePolicy.appBudgetBytes,
+                                                                    configuration: self.runtime.resourcePolicy.pressure)
+        if let level = monitor.sample(footprintBytes: census.footprintBytes, at: Date()) {
+          self.pressureMonitor = monitor
+          await self.runtime.relieveMemoryPressure(level, census: census, budget: self.runtime.resourcePolicy.appBudgetBytes)
+          monitor.notePassFinished(footprintBytes: census.footprintBytes)
+        }
+        self.pressureMonitor = monitor
       }
     }
   }
@@ -783,7 +862,96 @@ final class AppServices {
   private func relieveMemoryPressure(_ level: PressureRelief.Level) async {
     guard runtime.automaticPressureRelief else { return }
     let census = await Task.detached(priority: .utility) { ProcessCensus.current() }.value
-    await runtime.relieveMemoryPressure(level, census: census)
+    if runtime.resourcePolicy.perWindowBudgetGating {
+      lastWindowFootprints = await runtime.windowFootprints(census: census)
+    }
+    if var monitor = pressureMonitor {
+      _ = monitor.sample(footprintBytes: census.footprintBytes, at: Date(), systemLevel: level)
+      pressureMonitor = monitor
+    }
+    await runtime.relieveMemoryPressure(level, census: census, budget: runtime.resourcePolicy.appBudgetBytes)
+  }
+
+  /// Starts idle window suspension when the active memory profile asks for it; `automatic` keeps the existing behavior
+  /// with no extra timer. Event-triggered resume is wired to app/window activation and input; showing a window reloads
+  /// its pages through the existing visibility paths. Process suspension is intentionally limited to explicitly
+  /// registered nonessential processes through `IdleProcessSignaling`; Chromium helpers are never registered.
+  private func startIdleSuspension() {
+    let policy = runtime.resourcePolicy
+    guard let threshold = policy.idleWindowSuspensionSeconds else { return }
+    let processThreshold = policy.idleProcessSuspensionSeconds ?? threshold
+    idleSuspensionController.update(configuration: IdleSuspensionConfiguration(windowIdleThreshold: threshold,
+                                                                              processIdleThreshold: processThreshold))
+    let now = Date()
+    for app in windows.open { idleWindowActivity[app.windowID] = now }
+    let center = NotificationCenter.default
+    for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                 NSWindow.didBecomeKeyNotification, NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+                 NSWindow.didChangeOcclusionStateNotification] {
+      idleObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        MainActor.assumeIsolated {
+          guard let self, let active = self.windows.active else { return }
+          self.noteIdleActivity(for: active)
+        }
+      })
+    }
+    // Pointer action: none — notes activity and resumes idle suspension
+    idleInputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] event in
+      MainActor.assumeIsolated {
+        if let self, let active = self.windows.active { self.noteIdleActivity(for: active) }
+      }
+      return event
+    }
+    idleSuspensionTimer = Task { @MainActor [weak self] in
+      while true {
+        do { try await Task.sleep(for: .seconds(30), tolerance: .seconds(5)) } catch { return }
+        guard let self, !self.stopped else { return }
+        self.runIdleSuspensionPass()
+      }
+    }
+  }
+
+  private func noteIdleActivity(for app: AppState) {
+    let now = Date()
+    idleWindowActivity[app.windowID] = now
+    if idleSuspensionController.suspendedWindows.contains(app.windowID) {
+      _ = idleSuspensionController.note(.activity(windowID: app.windowID), at: now)
+      app.refreshDisplayedTabs(immediately: true)
+    }
+  }
+
+  private func runIdleSuspensionPass() {
+    guard let threshold = runtime.resourcePolicy.idleWindowSuspensionSeconds else { return }
+    let now = Date()
+    let snapshots: [IdleWindowSnapshot] = windows.open.map { app in
+      let window = app.window
+      let minimized = window?.isMiniaturized == true
+      let occluded = !(window?.occlusionState.contains(.visible) ?? false)
+      let visibleAndActive = NSApp.isActive && app.isActiveWindow && !minimized && !occluded
+      let tabs = app.currentWorkspace?.tabs ?? []
+      let audible = tabs.contains { $0.liveState.isPlayingAudio }
+      let playingVideo = tabs.contains { $0.liveState.isPlayingVideo }
+      let recording = tabs.contains { $0.liveState.screenShare != nil || $0.liveState.sharedBy != nil }
+      let agent = tabs.contains { runtime.isAgentActiveOnPage?($0) == true }
+      let last: Date
+      if let known = idleWindowActivity[app.windowID] {
+        last = known
+      } else {
+        idleWindowActivity[app.windowID] = now
+        last = now
+      }
+      return IdleWindowSnapshot(id: app.windowID, lastActivity: last, isVisible: visibleAndActive, isKey: app.isActiveWindow,
+                                isMinimized: minimized, isOccluded: occluded, isAudible: audible, isPlayingVideo: playingVideo,
+                                isRecording: recording, hasActiveAgent: agent)
+    }
+    let plan = idleSuspensionController.evaluate(windows: snapshots, processes: [], at: now)
+    for id in plan.windowsToSuspend {
+      guard let app = windows.open.first(where: { $0.windowID == id }), let workspace = app.currentWorkspace else { continue }
+      runtime.suspendHiddenPages(in: workspace, now: now, maxIdle: threshold)
+    }
+    for id in plan.windowsToResume {
+      windows.open.first(where: { $0.windowID == id })?.refreshDisplayedTabs(immediately: true)
+    }
   }
 
   /// One flight recorder sample (the census tick, and "Dew is slow right now"'s quicker ones): the census it took.

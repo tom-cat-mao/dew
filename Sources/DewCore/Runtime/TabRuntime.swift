@@ -2124,9 +2124,26 @@ public final class TabRuntime {
     let next = nextUp().ids
     if next != nextUpTabIDs { nextUpTabIDs = next; schedulePageAfterClosing() }
     guard preferences.enableAutomaticPageSuspension else { return }
-    for id in SuspensionPolicy.tabsToSuspend(suspensionCandidates, now: now, maxIdle: preferences.pageUnloadDelay.seconds) {
-      guard let tab = findTab(id) else { continue }
+    let candidates = suspensionCandidates
+    for id in SuspensionPolicy.tabsToSuspend(candidates, now: now, maxIdle: effectiveMaxIdle, keepRecent: resourcePolicy.keepRecent) {
+      guard let tab = findTab(id), stillMayFree(tab, now: now),
+            budgetAllows(tab, reason: .suspension, footprint: lastFootprint?.bytes) else { continue }
       // The policy let a page with back/forward history go only to be freed in place: it never loses it here.
+      free(tab, orClose: !tab.liveState.canGoBack && !tab.liveState.canGoForward)
+    }
+  }
+
+  /// Frees hidden pages of one idle window's workspace after `maxIdle`, used by the idle-window suspension policy. The
+  /// same protections apply as automatic suspension; showing the window reloads the pages through the existing paths.
+  public func suspendHiddenPages(in workspace: Workspace, now: Date = Date(), maxIdle: TimeInterval) {
+    guard preferences.enableAutomaticPageSuspension, maxIdle >= 0 else { return }
+    let ids = Set(workspace.tabs.map(\.id))
+    let candidates = suspensionCandidates.filter { ids.contains($0.id) }
+    // Keep every candidate "recent" so only the age test (the idle threshold) frees pages, not the recency rule.
+    let keepAll = max(1, candidates.count)
+    for id in SuspensionPolicy.tabsToSuspend(candidates, now: now, maxIdle: maxIdle, keepRecent: keepAll) {
+      guard let tab = findTab(id), stillMayFree(tab, now: now),
+            budgetAllows(tab, reason: .idleWindow, footprint: lastFootprint?.bytes) else { continue }
       free(tab, orClose: !tab.liveState.canGoBack && !tab.liveState.canGoForward)
     }
   }
@@ -2135,7 +2152,7 @@ public final class TabRuntime {
   /// (`SuspensionPolicy.nextDeadline`); nil with suspension off or no page waiting.
   public func nextSuspensionDeadline(now: Date = Date()) -> Date? {
     guard preferences.enableAutomaticPageSuspension else { return nil }
-    return SuspensionPolicy.nextDeadline(suspensionCandidates, now: now, maxIdle: preferences.pageUnloadDelay.seconds)
+    return SuspensionPolicy.nextDeadline(suspensionCandidates, now: now, maxIdle: effectiveMaxIdle, keepRecent: resourcePolicy.keepRecent)
   }
 
   /// Read-only policy snapshot for diagnostics; it contains identities and protection flags, never page content. Pages
@@ -2249,7 +2266,50 @@ public final class TabRuntime {
                                isNextUp: loadsPageAfterClosing && nextUpTabIDs.contains(tab.id),
                                // Not for a card closed with its ✕: nothing is left to play it again from.
                                pausedMediaSince: tab.liveState.mediaSession == nil || tab.liveState.mediaDismissed ? nil : tab.liveState.mediaPausedAt,
-                               keepLoaded: tab.keepLoaded)
+                               keepLoaded: tab.keepLoaded,
+                               isPlayingVideo: tab.liveState.isPlayingVideo || (tab.liveState.hasVideo && tab.liveState.isPlayingAudio),
+                               isRecording: tab.liveState.screenShare != nil || tab.liveState.sharedBy != nil
+                                 || (browsers[tab.id].map { $0.state.isCapturingCamera || $0.state.isCapturingMicrophone || $0.state.isCapturingScreen } ?? false),
+                               isAgentActive: isAgentActive(tab))
+  }
+
+  /// Whether an agent is using `tab` now: an explicit hook (the app's `AgentPresence` marks), else a live thread in the
+  /// Agents hub that owns the page.
+  private func isAgentActive(_ tab: BrowserTab) -> Bool {
+    if let hook = isAgentActiveOnPage { return hook(tab) }
+    guard tab.workspace?.isAgents == true else { return false }
+    if let thread = library.agentThread(owning: tab) ?? library.agentThread(tab: tab.id) {
+      return library.agentThreadIsLive?(thread.id) == true
+    }
+    return false
+  }
+
+  /// The "Unload after" wait in effect: the person's choice, capped by an explicit low-memory/balanced policy. The
+  /// automatic profile leaves the person's choice (and the Mac's default) untouched.
+  private var effectiveMaxIdle: TimeInterval {
+    let chosen = preferences.pageUnloadDelay.seconds
+    switch resourcePolicy.profile {
+    case .automatic, .unrestricted: return chosen
+    case .lowMemory, .balanced: return min(chosen, resourcePolicy.unloadDelay.seconds)
+    }
+  }
+
+  /// Whether the per-window/app budget gate allows an automatic discard of `tab` with `reason` at `footprint`.
+  /// With no gate (or no census footprint yet) existing behavior is preserved.
+  private func budgetAllows(_ tab: BrowserTab, reason: MemoryBudgetGate.DiscardReason, footprint: UInt64?) -> Bool {
+    guard let gate = budgetGate, gate.perWindowGatingEnabled, let footprint else { return true }
+    let id = windowIDForTab?(tab)
+    let windowFootprint = id.flatMap { windowFootprints?()[$0] }
+    return gate.allows(reason, appFootprintBytes: footprint, windowID: id, windowFootprintBytes: windowFootprint,
+                       windowCount: windowCount?() ?? 1)
+  }
+
+  /// Keeps a page protected by a reason that started while an earlier candidate list was built: re-checked right before
+  /// every automatic free.
+  private func stillMayFree(_ tab: BrowserTab, now: Date, level: PressureRelief.Level? = nil) -> Bool {
+    let candidate = candidate(for: tab)
+    if let level { return SuspensionPolicy.pressureKeepReason(candidate, level: level) == nil }
+    return SuspensionPolicy.stayReason(candidate, now: now) == nil
   }
 
   /// A hidden loaded page's place in the automatic pass: kept (a favorite, or its `StayReason`), or else, with
@@ -2278,7 +2338,7 @@ public final class TabRuntime {
       .compactMap(findTab).filter { !$0.liveState.isDiscarded && browsers[$0.id] != nil }
     guard !tabs.isEmpty else { return nil }
     let hidden = tabs.filter { !visibleTabIDs.contains($0.id) }
-    let due = hidden.isEmpty ? [] : Set(SuspensionPolicy.tabsToSuspend(suspensionCandidates, now: now, maxIdle: preferences.pageUnloadDelay.seconds))
+    let due = hidden.isEmpty ? [] : Set(SuspensionPolicy.tabsToSuspend(suspensionCandidates, now: now, maxIdle: effectiveMaxIdle, keepRecent: resourcePolicy.keepRecent))
     let reasons = Set(hidden.map { standing(of: $0, due: due, now: now) })
       .sorted { (Self.keepRank($0), $0) < (Self.keepRank($1), $1) }
     return HealthSample.Keep(favorite: tabs.contains(where: \.isFavorite), keepLoaded: tabs.contains(where: \.keepLoaded),
@@ -2620,6 +2680,10 @@ public final class TabRuntime {
           if reason != .keepLoaded { kept = true }
           continue
         }
+        guard budgetAllows(tab, reason: .closedWindow, footprint: lastFootprint?.bytes) else {
+          kept = true
+          continue
+        }
         free(tab, orClose: true)
         pass.freed += 1
         closedWindowFreedCount += 1
@@ -2639,6 +2703,20 @@ public final class TabRuntime {
 
   // MARK: Memory pressure (proposal B)
 
+  /// The resource policy for this Mac and the person's memory profile. Set by `AppServices`; its automatic default
+  /// preserves the existing pressure and suspension behavior for tests and callers that don't set one.
+  public var resourcePolicy = ResourceProfileCenter.policy(forMemory: ProcessInfo.processInfo.physicalMemory)
+  /// Per-window/app budget gate for the automatic discard paths. Nil (or a gate with gating off) keeps the existing
+  /// behavior; `AppServices` sets a gated one for explicit memory-saving profiles.
+  public var budgetGate: MemoryBudgetGate?
+  /// Optional window-level facts for the budget gate: which window a page belongs to, how many windows are open, and
+  /// each window's current footprint.
+  public var windowIDForTab: (@MainActor (BrowserTab) -> UUID?)?
+  public var windowCount: (@MainActor () -> Int)?
+  public var windowFootprints: (@MainActor () -> [UUID: UInt64])?
+  /// Whether an agent is working on `tab` now. `AppServices` wires this to `AgentPresence` marks; `nil` falls back to
+  /// live agent threads in the library.
+  public var isAgentActiveOnPage: (@MainActor (BrowserTab) -> Bool)?
   /// A page hidden for less than this stays, unless the pressure is critical.
   public var pressureMinimumHidden: TimeInterval = PressureRelief.minimumHidden
   /// The app's watch (macOS memory pressure, the 30 s budget check) runs passes only while this is on (a test running
@@ -2705,6 +2783,29 @@ public final class TabRuntime {
     return out
   }
 
+  /// Approximate footprint of each window's loaded pages from their renderers in `census`, for the per-window budget
+  /// gate. Shared renderers count in each window that uses them; a page with no window assignment isn't counted.
+  public func windowFootprints(census: ProcessCensus) async -> [UUID: UInt64] {
+    guard let windowIDForTab else { return [:] }
+    let pids = await rendererProcessIDsByPage()
+    let renderers = census.renderers
+    var out: [UUID: UInt64] = [:]
+    for (tabID, set) in pids {
+      guard let tab = findTab(tabID), let windowID = windowIDForTab(tab) else { continue }
+      for pid in set {
+        if let bytes = renderers[pid] { out[windowID, default: 0] += bytes }
+      }
+    }
+    return out
+  }
+
+  /// Records the latest app footprint for budget gating of all automatic discard paths (called by the health/memory
+  /// watch even when no pressure pass runs, so suspension and closed-window passes see the current budget position).
+  public func noteAppFootprint(_ footprintBytes: UInt64, budget: UInt64? = nil) {
+    let resolved = budget ?? (resourcePolicy.profile == .automatic ? PressureRelief.budgetBytes : resourcePolicy.appBudgetBytes)
+    lastFootprint = (footprintBytes, resolved)
+  }
+
   /// The hidden pages a pass may free now, with what their own renderers hold (`census`).
   public func pressureCandidates(census: ProcessCensus, level: PressureRelief.Level) async -> [PressureRelief.Page] {
     let pids = await rendererProcessIDsByPage()
@@ -2728,8 +2829,9 @@ public final class TabRuntime {
   /// browser closes). Favorites stay.
   @discardableResult
   public func relieveMemoryPressure(_ level: PressureRelief.Level, census: ProcessCensus,
-                                    budget: UInt64 = PressureRelief.budgetBytes) async -> PressureRelief.Result {
+                                    budget: UInt64? = nil) async -> PressureRelief.Result {
     var result = PressureRelief.Result(level: level)
+    let budget = budget ?? (resourcePolicy.profile == .automatic ? PressureRelief.budgetBytes : resourcePolicy.appBudgetBytes)
     lastFootprint = (census.footprintBytes, budget)
     var excess = PressureRelief.excess(at: level, footprint: census.footprintBytes, budget: budget)
     guard excess != 0 else { return result }
@@ -2768,11 +2870,14 @@ public final class TabRuntime {
     if level == .budget { pages.removeAll { $0.reclaimableBytes == 0 } }
     result.candidates = pages.count
     let byID = Dictionary(uniqueKeysWithValues: pages.map { ($0.id, $0) })
+    let reason: MemoryBudgetGate.DiscardReason = level == .critical ? .pressureCritical
+      : level == .warning ? .pressureWarning : .pressureBudget
     for id in PressureRelief.pagesToFree(pages, excessBytes: excess) {
       // Checked again after the previous page's turn: shown, a favorite, deleted, kept for a reason, or shown moments ago.
       guard let tab = findTab(id), browsers[id] != nil, !tab.isFavorite, !tab.liveState.pendingDeletion, !tab.liveState.isDiscarded,
             SuspensionPolicy.pressureKeepReason(candidate(for: tab), level: level) == nil,
-            level == .critical || Date().timeIntervalSince(hiddenSince[id] ?? Date()) >= pressureMinimumHidden else { continue }
+            level == .critical || Date().timeIntervalSince(hiddenSince[id] ?? Date()) >= pressureMinimumHidden,
+            budgetAllows(tab, reason: reason, footprint: census.footprintBytes) else { continue }
       free(tab, orClose: true)
       result.freed.append(id)
       result.estimatedBytes += byID[id]?.reclaimableBytes ?? 0
@@ -5782,12 +5887,18 @@ public enum SuspensionPolicy {
     public var isNextUp: Bool
     /// The person chose "Keep loaded" (`BrowserTab.keepLoaded`).
     public var keepLoaded: Bool
+    /// A video is playing in the page (`TabLiveState.isPlayingVideo`), even without sound: it stays under every pass.
+    public var isPlayingVideo: Bool
+    /// The page is recording (camera, microphone or screen): it stays under every pass.
+    public var isRecording: Bool
+    /// An agent is working on the page now (an active agent run or live agent thread): it stays under every pass.
+    public var isAgentActive: Bool
     public init(id: UUID, lastAccessed: Date?, isVisible: Bool, leftAt: Date? = nil, isPlayingAudio: Bool = false,
                 inMiniWindow: Bool = false, isCapturingMedia: Bool = false, notificationsAlwaysAllowed: Bool = false,
                 hasPopup: Bool = false, hasHistory: Bool = false, keepsHistoryWhenFreed: Bool = false,
                 isInPictureInPicture: Bool = false, hasActiveDownload: Bool = false,
                 hasEdits: Bool = false, inFullscreenWindow: Bool = false, isNextUp: Bool = false, pausedMediaSince: Date? = nil,
-                keepLoaded: Bool = false) {
+                keepLoaded: Bool = false, isPlayingVideo: Bool = false, isRecording: Bool = false, isAgentActive: Bool = false) {
       self.id = id; self.lastAccessed = lastAccessed; self.isVisible = isVisible; self.leftAt = leftAt
       self.isPlayingAudio = isPlayingAudio
       self.inMiniWindow = inMiniWindow; self.isCapturingMedia = isCapturingMedia
@@ -5798,6 +5909,7 @@ public enum SuspensionPolicy {
       self.isNextUp = isNextUp
       self.pausedMediaSince = pausedMediaSince
       self.keepLoaded = keepLoaded
+      self.isPlayingVideo = isPlayingVideo; self.isRecording = isRecording; self.isAgentActive = isAgentActive
     }
   }
 
@@ -5812,6 +5924,12 @@ public enum SuspensionPolicy {
     /// Playing sound the user hears (a muted page isn't heard): kept under memory pressure only. A closed window's
     /// page stops playing with its window.
     case audible
+    /// Playing video (with or without sound).
+    case playingVideo = "playing-video"
+    /// Recording from the camera, microphone or screen.
+    case recording
+    /// An agent is working on the page now (its run or thread is live).
+    case agentActive = "agent-active"
     /// Typed into: what was typed would be lost.
     case edits
     /// Its popup (a sign-in window) is open.
@@ -5831,6 +5949,9 @@ public enum SuspensionPolicy {
     if c.isVisible || c.inMiniWindow || c.inFullscreenWindow { return .shown }
     if c.isInPictureInPicture { return .pictureInPicture }
     if c.isCapturingMedia { return .capturing }
+    if c.isRecording { return .recording }
+    if c.isPlayingVideo { return .playingVideo }
+    if c.isAgentActive { return .agentActive }
     if c.hasEdits { return .edits }
     if c.hasPopup { return .popup }
     if c.hasActiveDownload { return .download }
@@ -5859,8 +5980,9 @@ public enum SuspensionPolicy {
   /// The pages to free now. `maxIdle` is the person's "Unload after" (`PageUnloadDelay.seconds`): a page left longer than
   /// that goes, even among the 10 most recent (a Mac short of memory with a few pages and a 3-minute wait frees them after
   /// 3 minutes); one not among the 10 most recent goes at once.
-  public static func tabsToSuspend(_ candidates: [Candidate], now: Date, maxIdle: TimeInterval = maxIdle) -> [UUID] {
-    let recent = recentIDs(candidates)
+  public static func tabsToSuspend(_ candidates: [Candidate], now: Date, maxIdle: TimeInterval = maxIdle,
+                                   keepRecent: Int = SuspensionPolicy.keepRecent) -> [UUID] {
+    let recent = recentIDs(candidates, keepRecent: keepRecent)
     return candidates.filter { c in
       guard mayFree(c, now: now) else { return false }
       return now.timeIntervalSince(leftAt(c)) > maxIdle || !recent.contains(c.id)
@@ -5870,8 +5992,9 @@ public enum SuspensionPolicy {
   /// When the next page now kept only for its wait (left too recently, or its media paused too recently) is due, so the
   /// pass can run then rather than up to a minute later (`AppServices`' suspension timer). Nil when none is waiting:
   /// pages kept for anything else (on screen, playing, typed into…) are looked at again on the regular pass.
-  public static func nextDeadline(_ candidates: [Candidate], now: Date, maxIdle: TimeInterval = maxIdle) -> Date? {
-    let recent = recentIDs(candidates)
+  public static func nextDeadline(_ candidates: [Candidate], now: Date, maxIdle: TimeInterval = maxIdle,
+                                  keepRecent: Int = SuspensionPolicy.keepRecent) -> Date? {
+    let recent = recentIDs(candidates, keepRecent: keepRecent)
     return candidates.compactMap { c -> Date? in
       // A page not among the 10 most recent goes at the next pass whatever its wait.
       guard recent.contains(c.id), mayFree(c, now: .distantFuture) else { return nil }
@@ -5886,11 +6009,11 @@ public enum SuspensionPolicy {
     max(c.lastAccessed ?? .distantPast, c.leftAt ?? .distantPast)
   }
 
-  /// The 10 most recently used pages outside mini-windows.
-  private static func recentIDs(_ candidates: [Candidate]) -> Set<UUID> {
+  /// The most recently used pages outside mini-windows (10 by default, fewer in a low-memory profile).
+  private static func recentIDs(_ candidates: [Candidate], keepRecent: Int = SuspensionPolicy.keepRecent) -> Set<UUID> {
     let ranked = candidates.filter { !$0.inMiniWindow }
       .sorted { ($0.lastAccessed ?? .distantPast) > ($1.lastAccessed ?? .distantPast) }
-    return Set(ranked.prefix(keepRecent).map(\.id))
+    return Set(ranked.prefix(max(0, keepRecent)).map(\.id))
   }
 
   /// Nothing keeps the page loaded but its wait: hidden, silent, not capturing, not typed into, not kept by the person…
@@ -5899,7 +6022,8 @@ public enum SuspensionPolicy {
   /// What keeps a page loaded through the automatic pass whatever its wait, as the health sample's busiest renderer names
   /// it (`stayReason(_:now:)`).
   public enum StayReason: String, CaseIterable, Sendable {
-    case keepLoaded = "keep-loaded", shown, audible, miniWindow = "mini-window", capturing, notifications, popup
+    case keepLoaded = "keep-loaded", shown, audible, playingVideo = "playing-video", miniWindow = "mini-window", capturing
+    case recording, agentActive = "agent-active", notifications, popup
     case nextUp = "next-up", edits, pictureInPicture = "picture-in-picture", download, pausedMedia = "paused-media", history
   }
 
@@ -5908,8 +6032,11 @@ public enum SuspensionPolicy {
     if c.keepLoaded { return .keepLoaded }
     if c.isVisible { return .shown }
     if c.isPlayingAudio { return .audible }
+    if c.isPlayingVideo { return .playingVideo }
     if c.inMiniWindow { return .miniWindow }
     if c.isCapturingMedia { return .capturing }
+    if c.isRecording { return .recording }
+    if c.isAgentActive { return .agentActive }
     if c.notificationsAlwaysAllowed { return .notifications }
     if c.hasPopup { return .popup }
     // Closing the page on screen shows it next: loaded ahead for that (`TabRuntime.loadPageAfterClosing`).

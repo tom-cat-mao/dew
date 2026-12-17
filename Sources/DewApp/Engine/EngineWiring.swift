@@ -155,6 +155,18 @@ enum EngineWiring {
       NSLog("Dew: cookie key %@ (%@)", cookieKey.key, cookieKey.reason)
     }
     cookieKeyAtLaunch = cookieKey
+    // Same-origin idle renderer sharing: an explicit memory profile (or the DEW_RENDERER_SHARING A/B switch) asks for
+    // Chromium's process-per-site model; automatic keeps the existing process-per-site-instance behavior. Critical
+    // origins are isolated with --isolate-origins.
+    let resourcePolicy = ResourceProfileCenter.policy(forMemory: ProcessInfo.processInfo.physicalMemory,
+                                                      profile: preferences.memoryProfile)
+    let sharingSwitches = RendererSharingPolicy.engineSwitches(requested: resourcePolicy.rendererSharingEnabled)
+    for (name, value) in sharingSwitches where switches[name] == nil {
+      switches[name] = value
+    }
+    if sharingSwitches["process-per-site"] != nil {
+      NSLog("Dew: same-origin renderer sharing on (profile %@)", resourcePolicy.profile.rawValue)
+    }
     var engineOptions = EngineOptions(
       userDataDirectory: chromiumRoot,
       accountProfile: accountProfile(options),

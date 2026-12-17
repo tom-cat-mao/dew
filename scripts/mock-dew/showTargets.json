@@ -614,6 +614,12 @@
       "place" : "Settings › Advanced › Performance"
     },
     {
+      "description" : "Memory profile, in Settings › Advanced.",
+      "id" : "settings.memory-profile",
+      "name" : "Memory profile",
+      "place" : "Settings › Advanced › Performance"
+    },
+    {
       "description" : "Ask before using Keep loaded, in Settings › Advanced.",
       "id" : "settings.ask-before-keep-loaded",
       "name" : "Ask before using Keep loaded",
