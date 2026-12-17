@@ -24,10 +24,10 @@ final class LocalAgentChatView: NSView {
     self.list = LocalChatList(app: app, store: store, threadID: threadID, usesReadingColumn: usesReadingColumn) { url in
       if app.currentWorkspace?.isAgents == true {
         if app.actions.openInAgentThread(url, thread: threadID) == nil {
-          app.actions.openURL(url)
+          _ = app.actions.createTab(in: app.currentWorkspace, url: url, switchToTab: true)
         }
       } else {
-        app.actions.openURL(url)
+        _ = app.actions.createTab(in: app.currentWorkspace, url: url, switchToTab: true)
       }
     }
     super.init(frame: .zero)

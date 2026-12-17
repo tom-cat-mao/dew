@@ -183,9 +183,8 @@ final class LocalToolStepRow: NSView {
     addSubview(expandButton)
 
     if let openedURL {
-      let btn = StandardButton(app: app, title: "Open page", style: .secondary)
+      let btn = SettingsButton.make(app: app, title: "Open page") { [weak self] in self?.onOpenURL?(openedURL) }
       btn.setAccessibilityIdentifier("dewLocalAgent.row.tool.openPage")
-      btn.action = { [weak self] in self?.onOpenURL?(openedURL) }
       addSubview(btn)
       self.openPageButton = btn
     }
@@ -234,7 +233,7 @@ final class LocalToolStepRow: NSView {
 
     var rightEdge = bounds.width - Self.sideInset
     if let openPageButton {
-      let btnSize = openPageButton.fittingSize
+      let btnSize = SettingsButton.size(openPageButton)
       rightEdge -= btnSize.width
       openPageButton.frame = CGRect(x: rightEdge, y: (Self.headerHeight - btnSize.height) / 2,
                                     width: btnSize.width, height: btnSize.height)
@@ -281,27 +280,28 @@ final class LocalApprovalRow: NSView {
       wantsLayer = true
       addSubview(dialog)
 
-      var more: [PromptCard.Button.More] = [
-        .item(title: "Allow once", chosen: true, action: { onDecision(.allowOnce) }),
-      ]
+      var more: [DewMenuItem] = []
       if request.allowsChatScope {
-        more.append(.item(title: "Allow for this chat", chosen: false, action: { onDecision(.allowForChat) }))
+        more.append(.button("Allow for this chat", image: NSImage(size: NSSize(width: 16, height: 16)), checked: false) {
+          onDecision(.allowForChat)
+        })
       }
       if request.allowsAlwaysScope {
-        more.append(.divider)
-        more.append(.item(title: "Always allow \(request.toolName)", chosen: false, action: { onDecision(.allowAlways) }))
+        more.append(.button("Always allow \(request.toolName)", image: NSImage(size: NSSize(width: 16, height: 16)), checked: false) {
+          onDecision(.allowAlways)
+        })
       }
 
       let mainButton = PromptCard.Button(
-        role: .mainAction,
         title: "Allow once",
+        role: .mainAction,
         shortcutEnabled: false,
-        more: more.count > 1 ? more : nil,
+        more: more,
         action: { onDecision(.allowOnce) }
       )
       let cancelButton = PromptCard.Button(
-        role: .cancelAction,
         title: "Don't allow",
+        role: .cancelAction,
         shortcutEnabled: false,
         action: { onDecision(.deny) }
       )
@@ -380,7 +380,7 @@ final class LocalErrorRow: NSView {
     self.well = AgentInsetCardWell(app: app)
     self.onRetry = recoverable ? onRetry : nil
     self.nextStepLabel = nextStep.map { _ in WrapLabel(wrappingLabelWithString: "") }
-    self.retryButton = recoverable ? StandardButton(app: app, title: "Retry", style: .secondary) : nil
+    self.retryButton = recoverable ? SettingsButton.make(app: app, title: "Retry", action: {}) : nil
     super.init(frame: .zero)
     wantsLayer = true
     setAccessibilityIdentifier("dewLocalAgent.row.error")
@@ -429,7 +429,7 @@ final class LocalErrorRow: NSView {
       h += 4 + stepH
     }
     if let retryButton {
-      h += 10 + retryButton.fittingSize.height
+      h += 10 + SettingsButton.size(retryButton).height
     }
     return h + Self.inset
   }
@@ -453,7 +453,7 @@ final class LocalErrorRow: NSView {
     }
 
     if let retryButton {
-      let size = retryButton.fittingSize
+      let size = SettingsButton.size(retryButton)
       retryButton.frame = CGRect(x: textX, y: y + 10, width: size.width, height: size.height)
     }
   }

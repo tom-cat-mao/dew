@@ -18,7 +18,7 @@ final class LocalCodeBlockView: NSView {
   init(app: AppState, language: String?, code: String, openLink: @escaping (URL) -> Void) {
     self.codeString = code
     self.well = AgentInsetCardWell(app: app)
-    self.copyButton = TabActionIconButton(app: app, symbol: "doc.on.doc", label: "Copy code")
+    self.copyButton = TabActionIconButton(symbol: "doc.on.doc")
     let style = NSMutableParagraphStyle()
     style.lineSpacing = 2
     let font = DewType.font(12.5, design: .monospaced)
@@ -28,6 +28,7 @@ final class LocalCodeBlockView: NSView {
     self.codeText = SelectableText(attr, openLink: openLink)
     self.codeText.scrollsIntoView = false
     super.init(frame: .zero)
+    copyButton.setAccessibilityLabel("Copy code")
     wantsLayer = true
     addSubview(well)
 

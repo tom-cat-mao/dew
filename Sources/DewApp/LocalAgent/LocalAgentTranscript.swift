@@ -1,3 +1,4 @@
+import DewCore
 import Foundation
 
 /// Persisted attachment metadata stored inside `AgentThread.transcript`.
@@ -120,9 +121,95 @@ struct LocalAgentTranscript: Codable, Equatable, Sendable {
     guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8) else { return nil }
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .iso8601
-    guard let parsed = try? decoder.decode(LocalAgentTranscript.self, from: data),
-          parsed.version == currentVersion else { return nil }
-    return parsed
+    if let parsed = try? decoder.decode(LocalAgentTranscript.self, from: data),
+       parsed.version == currentVersion {
+      return parsed
+    }
+    if case .decoded(let chat) = LocalChatTranscript.decodeResult(raw) {
+      return from(chat)
+    }
+    return nil
+  }
+
+  /// Converts `DewCore.LocalChatTranscript` (persisted by `LocalAgentService`) into the UI's `LocalAgentTranscript`.
+  static func from(_ chat: LocalChatTranscript) -> LocalAgentTranscript {
+    let agent = chat.meta.agent.uiKind
+    let meta = LocalChatMeta(
+      agent: agent,
+      modelID: chat.meta.model ?? chat.meta.session?.model,
+      thinking: LocalAgentThinkingLevel.from(inApp: chat.meta.thinking ?? chat.meta.session?.thinking),
+      workingFolderPath: chat.meta.cwd ?? chat.meta.session?.cwd ?? NSHomeDirectory(),
+      fileAccess: (chat.meta.fileAccess ?? chat.meta.session?.permissionTier)?.uiFileAccess ?? .noSandbox,
+      sessionID: chat.meta.sessionId ?? chat.meta.session?.identifier
+    )
+    var items: [LocalChatItem] = []
+    for turn in chat.turns {
+      let qDate = turn.question.createdAt ?? chat.meta.createdAt
+      let attachments = turn.question.attachments.map { att in
+        let isImage = att.mimeType?.hasPrefix("image/") == true
+        return LocalChatAttachmentRecord(
+          id: att.id,
+          kind: isImage ? .picture : .file,
+          name: att.name,
+          detail: isImage ? "Image" : (att.byteCount.map { "\($0) bytes" } ?? "File"),
+          path: att.path
+        )
+      }
+      items.append(.user(id: UUID(), text: turn.question.text, attachments: attachments, createdAt: qDate))
+
+      let status: LocalAnswerStatus = switch turn.answer.status {
+      case .streaming: .streaming
+      case .done: .completed
+      case .canceled, .interrupted: .stopped
+      case .error: .failed
+      }
+      let segments: [LocalAssistantSegment] = turn.answer.blocks.map { block in
+        switch block {
+        case .reasoning(let id, let text):
+          return .reasoning(id: id, text: text, collapsed: true)
+        case .text(let id, let text):
+          return .markdown(id: id, text: text)
+        case .tool(let tool):
+          let toolStatus: LocalAgentToolStatus = switch tool.status {
+          case .pending, .awaitingApproval, .running: .running
+          case .completed: .completed
+          case .failed, .canceled: .failed
+          }
+          let args = tool.input.flatMap { value -> String? in
+            guard let d = try? JSONEncoder().encode(value) else { return nil }
+            return String(data: d, encoding: .utf8)
+          }
+          let openedURL: URL? = if case .object(let obj) = tool.input, case .string(let raw) = obj["url"] {
+            URL(string: raw)
+          } else {
+            nil
+          }
+          return .tool(id: UUID(), callID: tool.toolCallID, name: tool.name, title: tool.name,
+                       argumentsPreview: args, outputPreview: tool.resultPreview,
+                       status: toolStatus, expanded: false, openedURL: openedURL,
+                       screenshotPath: tool.images.first?.path)
+        case .approval(let app):
+          let uiDecision: LocalAgentApprovalDecision? = switch app.decision {
+          case .allowOnce: .allowOnce
+          case .allowSession: .allowForChat
+          case .allowAlways: .allowAlways
+          case .reject, .cancel, .selected: .deny
+          case nil: nil
+          }
+          let req = LocalAgentApprovalRequest(id: UUID(), runID: turn.id, kind: .tool, title: app.title,
+                                              detail: app.message ?? "", toolName: app.title)
+          return .approval(id: UUID(), request: req, decision: uiDecision,
+                           expired: uiDecision == nil && status != .streaming)
+        case .ask(let ask):
+          let body = "**Question:** \(ask.question)" + (ask.answer.map { "\n\n\($0)" } ?? "")
+          return .markdown(id: UUID(), text: body)
+        case .error(let err):
+          return .error(id: UUID(), message: err.message, nextStep: nil, recoverable: err.retryable)
+        }
+      }
+      items.append(.assistant(id: turn.id, agent: agent, segments: segments, status: status, createdAt: qDate))
+    }
+    return LocalAgentTranscript(version: currentVersion, meta: meta, items: items)
   }
 
   /// Clips oversized tool outputs and reasoning blocks before persisting.

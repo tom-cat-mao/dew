@@ -18,6 +18,7 @@ public final class LocalAgentPreferences {
     public static let dshExecutable = "localAgents.dsh.executable"
     public static let dshHome = "localAgents.dsh.home"
     public static let idleTimeout = "localAgents.idleTimeout"
+    public static let alwaysAllowedTools = "localAgents.alwaysAllowedTools"
   }
 
   public let defaults: UserDefaults
@@ -110,6 +111,30 @@ public final class LocalAgentPreferences {
       return value > 0 ? value : 10 * 60
     }
     set { defaults.set(newValue, forKey: Keys.idleTimeout) }
+  }
+
+  public var alwaysAllowedTools: [String: [String]] {
+    get { (defaults.dictionary(forKey: Keys.alwaysAllowedTools) as? [String: [String]]) ?? [:] }
+    set {
+      if newValue.isEmpty { defaults.removeObject(forKey: Keys.alwaysAllowedTools) }
+      else { defaults.set(newValue, forKey: Keys.alwaysAllowedTools) }
+    }
+  }
+
+  public func isToolAlwaysAllowed(_ toolName: String, for agent: InAppAgentKind) -> Bool {
+    alwaysAllowedTools[agent.rawValue]?.contains(toolName) == true
+  }
+
+  public func allowToolAlways(_ toolName: String, for agent: InAppAgentKind) {
+    var map = alwaysAllowedTools
+    var list = Set(map[agent.rawValue] ?? [])
+    list.insert(toolName)
+    map[agent.rawValue] = list.sorted()
+    alwaysAllowedTools = map
+  }
+
+  public func resetAlwaysAllowedTools() {
+    defaults.removeObject(forKey: Keys.alwaysAllowedTools)
   }
 }
 

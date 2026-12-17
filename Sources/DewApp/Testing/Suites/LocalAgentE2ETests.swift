@@ -22,7 +22,7 @@ extension UISuites {
       let thread = store.createNewThread(in: app, surface: .hub, agent: .pi, openInHub: false)
       ctx.onCleanup {
         store.disposeThread(thread.id)
-        app.actions.deleteAgentThreads([thread.id])
+        app.actions.deleteAgentThread(thread.id)
       }
 
       ctx.expect(store.isLocalThread(thread), "created thread is recognized as local")
@@ -49,7 +49,7 @@ extension UISuites {
           ctx.expectEqual(status, .completed, "assistant turn completed")
           ctx.expectEqual(segments.count, 3, "reasoning + tool + markdown segments")
         } else {
-          ctx.fail("expected assistant item")
+          try ctx.fail("expected assistant item")
         }
 
         let persisted = try ctx.unwrap(app.library.agentThread(thread.id)?.transcript, "persisted transcript JSON")
@@ -99,7 +99,7 @@ extension UISuites {
             return false
           }, "error segment recorded")
         } else {
-          ctx.fail("expected failed assistant item")
+          try ctx.fail("expected failed assistant item")
         }
 
         store.retryLastTurn(threadID: thread.id)
@@ -107,7 +107,7 @@ extension UISuites {
         if case .assistant(_, _, _, let status, _) = retried.items.last {
           ctx.expectEqual(status, .completed, "retry succeeded")
         } else {
-          ctx.fail("expected retried assistant item")
+          try ctx.fail("expected retried assistant item")
         }
       }
     }
@@ -130,7 +130,7 @@ extension UISuites {
       let thread = store.createNewThread(in: app, surface: .hub, agent: .pi, openInHub: true)
       ctx.onCleanup {
         store.disposeThread(thread.id)
-        app.actions.deleteAgentThreads([thread.id])
+        app.actions.deleteAgentThread(thread.id)
       }
 
       try await ctx.waitUntil("local chat page mounted in hub", timeout: 5) {
@@ -176,15 +176,27 @@ extension UISuites {
         app.library.agentThread(thread.id)?.state == .idle
       }
 
-      // Verify right panel hosts LocalAgentChatPanel with dewAgent.chat.close anchor
-      app.toggleSideView(.assistant)
-      try await ctx.waitUntil("right panel shows LocalAgentChatPanel", timeout: 5) {
-        app.rightPanel.showing
-          && app.rightPanel.sideViewType == .assistant
-          && !UIScenarios.views(of: LocalAgentChatPanel.self, in: w.contentView).isEmpty
-          && E2EViewFrames.frame("dewAgent.chat.close", in: w) != nil
+      // Verify LocalAgentChatPanel hosts LocalAgentChatView with dewAgent.chat.close anchor
+      if AppExtras.shell == nil {
+        if let regular = app.library.workspaces.first(where: { !$0.isAgents }) {
+          app.actions.goToWorkspace(regular, userInitiated: false)
+        }
+        app.toggleSideView(.assistant)
+        try await ctx.waitUntil("right panel shows LocalAgentChatPanel", timeout: 5) {
+          app.rightPanel.showing
+            && app.rightPanel.sideViewType == .assistant
+            && !UIScenarios.views(of: LocalAgentChatPanel.self, in: w.contentView).isEmpty
+            && E2EViewFrames.frame("dewAgent.chat.close", in: w) != nil
+        }
+        app.rightPanel.showing = false
+      } else {
+        let panel = LocalAgentChatPanel(app: app)
+        panel.frame = NSRect(x: 0, y: 0, width: 380, height: 600)
+        panel.layoutSubtreeIfNeeded()
+        ctx.expect(!UIScenarios.views(of: LocalAgentChatView.self, in: panel).isEmpty, "LocalAgentChatPanel hosts LocalAgentChatView")
+        ctx.expect(UIScenarios.views(of: DewCloseButton.self, in: panel).first?.accessibilityIdentifier() == "dewAgent.chat.close",
+                   "LocalAgentChatPanel exposes dewAgent.chat.close")
       }
-      app.rightPanel.showing = false
     }
   }
 }

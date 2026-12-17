@@ -29,7 +29,8 @@ enum LocalAgentHubIntegration {
 
   static func newHubChat(in app: AppState) {
     let store = LocalAgentStore.forApp(app)
-    store.createNewThread(in: app, surface: .hub, agent: .pi, openInHub: true)
+    let defaultAgent = app.services.localAgents?.preferences.defaultAgent.uiKind ?? .pi
+    store.createNewThread(in: app, surface: .hub, agent: defaultAgent, openInHub: true)
   }
 
   static func agentPage(app: AppState, tab: BrowserTab?, page: DewPage?, liveChat: UUID?) -> AgentPageMaker? {
@@ -39,7 +40,8 @@ enum LocalAgentHubIntegration {
       }
     }
     switch page {
-    case .agentThread(let id):
+    case .agentThread:
+      guard let id = DewPage.agentThreadID(tab?.url) else { return nil }
       return AgentPageMaker(identity: "local-thread-\(id.uuidString)") {
         LocalAgentChatPage(app: app, threadID: id)
       }
@@ -54,8 +56,10 @@ enum LocalAgentHubIntegration {
 
   static func agentPageRoute(app: AppState, tab: BrowserTab) -> String? {
     switch tab.dewPage {
-    case .agentThread(let id): return "local-thread-\(id.uuidString)"
-    case .agents: return tab.url.absoluteString
+    case .agentThread:
+      guard let id = DewPage.agentThreadID(tab.url) else { return nil }
+      return "local-thread-\(id.uuidString)"
+    case .agents: return tab.url?.absoluteString ?? DewPage.agents.url.absoluteString
     default: return nil
     }
   }
@@ -285,10 +289,10 @@ final class LocalHubLiveWallRow: NSView {
   }
 
   private func openOverview() {
-    if let hub = app.actions.ensureAgents(),
-       let existing = hub.tabs.first(where: { $0.dewPage == .agents }) {
+    let hub = app.actions.ensureAgents()
+    if let existing = hub.tabs.first(where: { $0.dewPage == .agents }) {
       app.actions.goToTab(existing)
-    } else if let hub = app.actions.ensureAgents() {
+    } else {
       _ = app.actions.createTab(in: hub, url: DewPage.agents.url, placement: .sectionTop, title: "Local Agents")
     }
   }
@@ -394,7 +398,10 @@ final class LocalAgentHubOverviewPage: NSView, DewPageView {
   init(app: AppState) {
     self.app = app
     self.store = LocalAgentStore.forApp(app)
-    self.newChatButton = StandardButton(app: app, title: "New chat", style: .primary)
+    self.newChatButton = SettingsButton.make(app: app, title: "New chat", prominent: true) { [weak app] in
+      guard let app else { return }
+      LocalAgentHubIntegration.newHubChat(in: app)
+    }
     super.init(frame: .zero)
     wantsLayer = true
     setAccessibilityIdentifier("dewLocalAgent.hub.overview")
@@ -408,10 +415,6 @@ final class LocalAgentHubOverviewPage: NSView, DewPageView {
     addSubview(subtitleLabel)
 
     newChatButton.setAccessibilityIdentifier("dewLocalAgent.hub.overview.newChat")
-    newChatButton.action = { [weak app] in
-      guard let app else { return }
-      LocalAgentHubIntegration.newHubChat(in: app)
-    }
     addSubview(newChatButton)
 
     listScroll.drawsBackground = false
@@ -457,11 +460,10 @@ final class LocalAgentHubOverviewPage: NSView, DewPageView {
     let recents = store.recentLocalThreads()
     for thread in recents {
       let title = thread.title ?? "\(thread.agentName) · New chat"
-      let btn = StandardButton(app: app, title: title, style: .secondary)
-      btn.setAccessibilityIdentifier("dewLocalAgent.hub.overview.thread")
-      btn.action = { [weak app] in
+      let btn = SettingsButton.make(app: app, title: title) { [weak app] in
         app?.actions.openAgentThreadChat(thread.id)
       }
+      btn.setAccessibilityIdentifier("dewLocalAgent.hub.overview.thread")
       listDoc.addSubview(btn)
       threadButtons.append(btn)
     }
@@ -482,7 +484,7 @@ final class LocalAgentHubOverviewPage: NSView, DewPageView {
     subtitleLabel.frame = CGRect(x: colX, y: y, width: colW, height: subH)
     y += subH + 14
 
-    let newBtnSize = newChatButton.fittingSize
+    let newBtnSize = SettingsButton.size(newChatButton)
     newChatButton.frame = CGRect(x: colX, y: y, width: newBtnSize.width, height: newBtnSize.height)
     y += newBtnSize.height + 20
 
@@ -491,7 +493,7 @@ final class LocalAgentHubOverviewPage: NSView, DewPageView {
 
     var docY: CGFloat = 0
     for btn in threadButtons {
-      let s = btn.fittingSize
+      let s = SettingsButton.size(btn)
       btn.frame = CGRect(x: 0, y: docY, width: min(colW, max(220, s.width)), height: s.height)
       docY += s.height + 8
     }

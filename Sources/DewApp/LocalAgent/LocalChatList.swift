@@ -24,7 +24,7 @@ final class LocalChatList: NSView {
   private var pinnedToBottom = true
   private var showJumpPill = false
   private var lastTranscript: LocalAgentTranscript?
-  private var boundsObserver: NSObjectProtocol?
+  nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
 
   init(app: AppState, store: LocalAgentStore, threadID: UUID, usesReadingColumn: Bool, openLink: @escaping (URL) -> Void) {
     self.app = app
@@ -32,8 +32,9 @@ final class LocalChatList: NSView {
     self.threadID = threadID
     self.usesReadingColumn = usesReadingColumn
     self.openLink = openLink
-    self.jumpPill = EmbossedCard(app: app, liveGlass: true)
+    self.jumpPill = EmbossedCard(app: app)
     super.init(frame: .zero)
+    self.jumpPill.liveGlass = true
     wantsLayer = true
     setAccessibilityIdentifier("dewLocalAgent.chat.list")
 

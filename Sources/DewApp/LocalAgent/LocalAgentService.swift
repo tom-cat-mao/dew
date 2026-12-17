@@ -35,7 +35,7 @@ final class LocalAgentService {
     var run: InAppAgentRun
     var process: AgentSession?
     var endpoint: InAppMCPEndpoint?
-    var runtime: (any LocalAgentRuntime)?
+    var runtime: (any DewCore.LocalAgentRuntime)?
     var workspace: LocalAgentRunWorkspace?
     var transcript: LocalChatTranscript
     var state: LocalAgentRunState = .idle
@@ -126,6 +126,45 @@ final class LocalAgentService {
 
   var isEnabled: Bool { preferences.isEnabled }
 
+  func defaultWorkingDirectory(for agent: InAppAgentKind) -> URL {
+    workingDirectory(for: agent)
+  }
+
+  /// Updates persisted per-thread configuration (agent/cwd/fileAccess/model/thinking) before or between runs.
+  func configureThread(_ threadID: UUID, agent: InAppAgentKind? = nil, cwd: String? = nil,
+                       fileAccess: LocalAgentPermissionTier? = nil, model: String? = nil,
+                       modelSpecified: Bool = false, thinking: String? = nil, thinkingSpecified: Bool = false) {
+    guard let library = library, let thread = library.agentThread(threadID), thread.kind == .local else { return }
+    if let active = runs[threadID] {
+      if let agent { active.transcript.meta.agent = agent }
+      if let cwd { active.transcript.meta.cwd = cwd }
+      if let fileAccess { active.transcript.meta.fileAccess = fileAccess }
+      if modelSpecified { active.transcript.meta.model = model }
+      if thinkingSpecified { active.transcript.meta.thinking = thinking }
+      flush(active, immediate: false)
+      return
+    }
+    let loaded = LocalAgentTranscriptStore.load(thread: thread, backupDirectory: backupDirectory)
+    var transcript: LocalChatTranscript
+    if let existing = loaded.transcript {
+      transcript = existing
+    } else {
+      if let raw = thread.transcript, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, loaded.backupURL == nil {
+        return
+      }
+      let resolvedAgent = agent ?? InAppAgentKind(rawValue: thread.agentName.lowercased()) ?? preferences.defaultAgent
+      transcript = LocalChatTranscript(meta: .init(agent: resolvedAgent,
+                                                   cwd: cwd ?? workingDirectory(for: resolvedAgent).path,
+                                                   fileAccess: fileAccess ?? preferences.fileAccess))
+    }
+    if let agent { transcript.meta.agent = agent }
+    if let cwd { transcript.meta.cwd = cwd }
+    if let fileAccess { transcript.meta.fileAccess = fileAccess }
+    if modelSpecified { transcript.meta.model = model }
+    if thinkingSpecified { transcript.meta.thinking = thinking }
+    _ = LocalAgentTranscriptStore.save(&transcript, threadID: threadID, library: library, touchActivity: false)
+  }
+
   /// Creates a local chat thread in the Agents hub (no UI is built here; the coordinator's hub rows/pages render it).
   @discardableResult
   func createThread(agent: InAppAgentKind, title: String? = nil, surface: AgentThread.Surface = .hub,
@@ -133,7 +172,8 @@ final class LocalAgentService {
     guard let app = app ?? commands.delegate?.appState else { return nil }
     let workspace = app.library.currentWorkspace
     let thread = AgentThread(kind: .local, agentName: agent.displayName, title: title,
-                             sourceWorkspaceID: workspace?.id, sourceProfileID: workspace?.profileID, surface: surface)
+                             sourceWorkspaceID: workspace?.id, sourceProfileID: workspace?.profileID,
+                             surface: surface, sourceIsPrivate: workspace?.isPrivate)
     if app.actions.openAgentThread(thread) != nil {
       return app.library.agentThread(thread.id) ?? thread
     }
@@ -297,7 +337,7 @@ final class LocalAgentService {
     guard agent == .pi || agent == .dsh else { throw LocalAgentServiceError.notLocalThread }
     let session = transcript.meta.session
     let cwd: URL
-    if let saved = session?.cwd, !saved.isEmpty {
+    if let saved = session?.cwd ?? transcript.meta.cwd, !saved.isEmpty {
       cwd = URL(fileURLWithPath: saved).standardizedFileURL
       try? FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     } else {
@@ -320,11 +360,12 @@ final class LocalAgentService {
       throw error
     }
     let env = await loginEnvironmentValue()
-    let model = preferences.model(for: agent) ?? session?.model
-    let thinking = preferences.thinking ?? session?.thinking
+    let model = transcript.meta.model ?? session?.model ?? preferences.model(for: agent)
+    let thinking = transcript.meta.thinking ?? session?.thinking ?? preferences.thinking
+    let permissionTier = transcript.meta.fileAccess ?? session?.permissionTier ?? preferences.fileAccess
     let configuration = LocalAgentRuntimeConfiguration(
       agent: agent, runID: thread.id, cwd: cwd, model: model, thinking: thinking,
-      permissionTier: preferences.fileAccess,
+      permissionTier: permissionTier,
       piConfigMode: preferences.piConfigMode, askBeforeTools: preferences.askBeforeTools,
       trustProject: false, workspace: workspace, loginEnvironment: env,
       piExecutableOverride: preferences.piExecutablePath, dshExecutableOverride: preferences.dshExecutablePath,
@@ -332,7 +373,7 @@ final class LocalAgentService {
       session: session, mcpEndpointURL: endpoint.url, mcpToken: endpoint.token)
     let queue = LocalAgentEventQueue(capacity: 512)
     var dshProcessKey: String?
-    let runtime: any LocalAgentRuntime
+    let runtime: any DewCore.LocalAgentRuntime
     switch agent {
     case .pi:
       runtime = PiRpcRuntime(configuration: configuration, eventQueue: queue)

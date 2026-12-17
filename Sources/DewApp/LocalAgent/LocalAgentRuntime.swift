@@ -186,6 +186,9 @@ enum LocalAgentRuntimeEvent: Sendable {
 /// Narrow UI-facing adapter contract for connecting a real Pi/Dsh backend or a fake test runtime.
 @MainActor
 protocol LocalAgentRuntime: AnyObject {
+  /// True when the runtime's backing service owns `AgentThread.transcript` persistence (e.g. `LocalAgentService`).
+  var ownsTranscriptPersistence: Bool { get }
+
   /// Returns currently known models for `agent` (empty until discovered or cached).
   func availableModels(for agent: LocalAgentKind) -> [LocalAgentModelOption]
 
@@ -204,6 +207,17 @@ protocol LocalAgentRuntime: AnyObject {
   /// Updates the selected thinking level for future turns in `threadID`.
   func setThinking(_ level: LocalAgentThinkingLevel, for threadID: UUID)
 
+  /// Syncs per-thread draft/config metadata (agent, working folder, file access, model, thinking) to the backend.
+  func configureThread(_ threadID: UUID, agent: LocalAgentKind, workingFolder: URL,
+                       fileAccess: LocalAgentFileAccess, modelID: String?, thinking: LocalAgentThinkingLevel)
+
   /// Releases runtime resources associated with `threadID` (e.g. on archive/delete).
   func disposeThread(_ threadID: UUID)
+}
+
+extension LocalAgentRuntime {
+  var ownsTranscriptPersistence: Bool { false }
+
+  func configureThread(_ threadID: UUID, agent: LocalAgentKind, workingFolder: URL,
+                       fileAccess: LocalAgentFileAccess, modelID: String?, thinking: LocalAgentThinkingLevel) {}
 }

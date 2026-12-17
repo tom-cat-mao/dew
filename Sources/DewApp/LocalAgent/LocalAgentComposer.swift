@@ -22,12 +22,13 @@ final class LocalAgentComposer: ChatFieldBox {
     self.store = store
     self.threadID = threadID
     self.picker = LocalAgentPicker(app: app, store: store, threadID: threadID)
-    self.attachButton = TabActionIconButton(app: app, symbol: "paperclip", label: "Attach files")
+    self.attachButton = TabActionIconButton(symbol: "paperclip")
     super.init(app: app)
 
     placeholderWords = "Ask local agent"
     setAccessibilityIdentifier("dewLocalAgent.composer")
 
+    attachButton.setAccessibilityLabel("Attach files")
     attachButton.setAccessibilityIdentifier("dewLocalAgent.composer.attach")
     attachButton.action = { [weak self] in self?.openAttachmentPanel() }
     attachTip = ToolTip(on: attachButton, app: app, text: { "Attach image or file" }, side: .above)
@@ -144,17 +145,13 @@ final class LocalAgentComposer: ChatFieldBox {
             self?.removeAttachment(id: attachment.id)
           }
         } else {
-          let tile = DewAgentFileLook.tile(for: URL(fileURLWithPath: "/tmp/\(name)"),
-                                           appearance: effectiveAppearance,
-                                           scale: window?.backingScaleFactor ?? 2)
+          let tile = DewAgentFileLook.Tile(thumbnail: nil, symbol: "photo", pointSize: 16)
           chip = DewAgentChip(app: app, tile: tile, name: name, detail: "Image", spoken: name) { [weak self] in
             self?.removeAttachment(id: attachment.id)
           }
         }
-      case .file(let url, let name, let detail):
-        let tile = DewAgentFileLook.tile(for: url,
-                                         appearance: effectiveAppearance,
-                                         scale: window?.backingScaleFactor ?? 2)
+      case .file(_, let name, let detail):
+        let tile = DewAgentFileLook.Tile(thumbnail: nil, symbol: "doc", pointSize: 16)
         chip = DewAgentChip(app: app, tile: tile, name: name, detail: detail, spoken: name) { [weak self] in
           self?.removeAttachment(id: attachment.id)
         }

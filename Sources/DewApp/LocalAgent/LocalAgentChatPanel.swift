@@ -27,8 +27,8 @@ final class LocalAgentChatPanel: NSView {
     let initialID = store.ensurePanelThread(in: app)
     self.activeThreadID = initialID
     self.chatView = LocalAgentChatView(app: app, threadID: initialID, usesReadingColumn: false)
-    self.newChatButton = TabActionIconButton(app: app, symbol: "square.and.pencil", label: "New chat")
-    self.recentButton = TabActionIconButton(app: app, symbol: "clock.arrow.circlepath", label: "Recent chats")
+    self.newChatButton = TabActionIconButton(symbol: "square.and.pencil")
+    self.recentButton = TabActionIconButton(symbol: "clock.arrow.circlepath")
     super.init(frame: .zero)
     wantsLayer = true
     setAccessibilityIdentifier("dewLocalAgent.panel")
@@ -38,9 +38,12 @@ final class LocalAgentChatPanel: NSView {
     titleLabel.textColor = .labelColor
     titleLabel.lineBreakMode = .byTruncatingTail
 
+    newChatButton.setAccessibilityLabel("New chat")
     newChatButton.setAccessibilityIdentifier("dewLocalAgent.panel.newChat")
     newChatButton.action = { [weak self] in self?.startNewChat() }
     newChatTip = ToolTip(on: newChatButton, app: app, text: { "New chat" }, side: .below)
+
+    recentButton.setAccessibilityLabel("Recent chats")
 
     recentButton.setAccessibilityIdentifier("dewLocalAgent.panel.recent")
     recentButton.action = { [weak self] in self?.openRecentMenu() }
@@ -139,10 +142,10 @@ final class LocalAgentChatPanel: NSView {
   override func layout() {
     super.layout()
     let headerH: CGFloat = 44
-    let closeSize = close.fittingSize
+    let closeSize = NSSize(width: DewCloseButton.side, height: DewCloseButton.side)
     close.frame = CGRect(x: 12, y: floor((headerH - closeSize.height) / 2), width: closeSize.width, height: closeSize.height)
 
-    let btnSize = newChatButton.fittingSize
+    let btnSize = NSSize(width: 24, height: 24)
     newChatButton.frame = CGRect(
       x: bounds.width - 12 - btnSize.width,
       y: floor((headerH - btnSize.height) / 2),

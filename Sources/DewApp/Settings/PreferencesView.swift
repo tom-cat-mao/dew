@@ -1243,6 +1243,69 @@ enum GeneralPreferences {
       guard PreferencesCategory.agentAccessHost == .advanced else { return [] }
       return [AgentsSettings.group(env: env, app: app, state: agentsState, title: "Outside agents", footer: nil, navigate: navigate)]
     }
+    let localPrefs = app.services.localAgents?.preferences ?? LocalAgentPreferences(defaults: app.services.defaults)
+    let localAgentsGroup = { () -> [Settings.Group] in
+      let thinkingCases = LocalAgentThinkingLevel.allCases
+      let currentThinking = LocalAgentThinkingLevel.from(inApp: localPrefs.thinking)
+      let tiers = LocalAgentPermissionTier.allCases
+      let folderSubtitle = localPrefs.workingFolderPath ?? "App workspace"
+      var rows: [Settings.Row] = [
+        Settings.Row(title: "Local agents", subtitle: "Run pi or dsh inside Dew's Agents hub and side panel.",
+                     control: .toggle(id: "Local agents", disabled: false, disabledValue: false,
+                                      get: { localPrefs.isEnabled },
+                                      set: { on in
+                                        localPrefs.isEnabled = on
+                                        built?.reload()
+                                      }))
+      ]
+      if localPrefs.isEnabled {
+        rows.append(contentsOf: [
+          Settings.Row(title: "Default local agent",
+                       control: .picker(id: "Default local agent",
+                                        titles: InAppAgentKind.allCases.map(\.displayName),
+                                        selected: { InAppAgentKind.allCases.firstIndex(of: localPrefs.defaultAgent) ?? 0 },
+                                        pick: { localPrefs.defaultAgent = InAppAgentKind.allCases[$0] })),
+          Settings.Row(title: "Default thinking level",
+                       control: .picker(id: "Default thinking level",
+                                        titles: thinkingCases.map(\.displayName),
+                                        selected: { thinkingCases.firstIndex(of: currentThinking) ?? 0 },
+                                        pick: { localPrefs.thinking = thinkingCases[$0].inAppThinking })),
+          Settings.Row(title: "Working folder", subtitle: folderSubtitle,
+                       control: .button(title: "Choose", prominent: false, id: "local-agents-folder") {
+                         let panel = NSOpenPanel()
+                         panel.canChooseFiles = false
+                         panel.canChooseDirectories = true
+                         panel.allowsMultipleSelection = false
+                         if panel.runModal() == .OK, let url = panel.url {
+                           localPrefs.workingFolderPath = url.path
+                           built?.reload()
+                         }
+                       }),
+          Settings.Row(title: "File access",
+                       subtitle: "Read only, Working folder, or Your pi/dsh config.",
+                       control: .picker(id: "File access",
+                                        titles: tiers.map(\.displayName),
+                                        selected: { tiers.firstIndex(of: localPrefs.fileAccess) ?? 0 },
+                                        pick: { localPrefs.fileAccess = tiers[$0] })),
+          Settings.Row(title: "Ask before local agent tools",
+                       subtitle: "Confirm tool calls from local agents before they run.",
+                       control: .toggle(id: "Ask before local agent tools", disabled: false, disabledValue: false,
+                                        get: { localPrefs.askBeforeTools },
+                                        set: { localPrefs.askBeforeTools = $0 })),
+          Settings.Row(title: "Keep pi extensions and skills",
+                       subtitle: "Load your own ~/.pi/agent extensions and skills.",
+                       control: .toggle(id: "Keep pi extensions and skills", disabled: false, disabledValue: false,
+                                        get: { localPrefs.piConfigMode == .user },
+                                        set: { localPrefs.piConfigMode = $0 ? .user : .clean })),
+          Settings.Row(title: "Reset allowed local tools",
+                       subtitle: "Clear tools you chose Always allow for.",
+                       control: .button(title: "Reset", prominent: false, id: "local-agents-reset-tools") {
+                         localPrefs.resetAlwaysAllowedTools()
+                       }),
+        ])
+      }
+      return [Settings.Group(title: "Local agents", footer: nil, rows: rows)]
+    }
     let page = SettingsPage(app: app, id: "advanced") {
       [
         Settings.Group(title: "Performance", footer: nil, rows: [
@@ -1297,7 +1360,7 @@ enum GeneralPreferences {
         ] + (ctx.offersStoplightIsland ? [
           Settings.Row(title: "Stoplight island", subtitle: SettingsSearch.stoplightIslandLine, control: pref(.stoplightIsland)),
         ] : [])),
-      ] + agents() + history() + (ctx.showsDeveloperMode ? [
+      ] + localAgentsGroup() + agents() + history() + (ctx.showsDeveloperMode ? [
         // Developer mode (`DeveloperMode`): only where its switch shows (a dev build, or an account with the flag).
         Settings.Group(title: "Developer", footer: nil, rows: [
           Settings.Row(title: "Developer mode", subtitle: "Adds a Developer menu and Lazy Search tools for testing pages and extensions.",

@@ -24,7 +24,18 @@ final class LocalAgentStore {
 
   init(services: AppServices? = nil, runtime: (any LocalAgentRuntime)? = nil) {
     self.services = services
-    self.runtime = runtime ?? FakeLocalAgentRuntime()
+    if let runtime {
+      self.runtime = runtime
+    } else if !TestLaunch.isE2E(), let service = services?.localAgents {
+      self.runtime = LocalAgentServiceRuntime(service: service, services: services)
+    } else {
+      self.runtime = FakeLocalAgentRuntime()
+    }
+    if let persisted = services?.localAgents?.preferences.alwaysAllowedTools {
+      for (agentKey, tools) in persisted {
+        self.alwaysAllowedTools[agentKey] = Set(tools)
+      }
+    }
   }
 
   /// Returns the shared `LocalAgentStore` for `app`.
@@ -62,9 +73,10 @@ final class LocalAgentStore {
   // MARK: - Thread Lifecycle
 
   func isLocalThread(_ thread: AgentThread) -> Bool {
+    if thread.kind == .local { return true }
     if transcripts[thread.id] != nil { return true }
     if LocalAgentTranscript.decode(thread.transcript) != nil { return true }
-    return thread.kind == .outside && (thread.agentName == LocalAgentKind.pi.displayName || thread.agentName == LocalAgentKind.dsh.displayName)
+    return false
   }
 
   func transcript(for threadID: UUID) -> LocalAgentTranscript {
@@ -95,29 +107,41 @@ final class LocalAgentStore {
   @discardableResult
   func createNewThread(in app: AppState,
                        surface: AgentThread.Surface = .hub,
-                       agent: LocalAgentKind = .pi,
+                       agent: LocalAgentKind? = nil,
                        openInHub: Bool = true) -> AgentThread {
     let now = app.actions.clock()
     let id = UUID()
-    let meta = LocalChatMeta(agent: agent)
+    let prefs = app.services.localAgents?.preferences
+    let resolvedAgent = agent ?? prefs?.defaultAgent.uiKind ?? .pi
+    let defaultFolder = app.services.localAgents?.defaultWorkingDirectory(for: resolvedAgent.inAppKind).path
+      ?? prefs?.workingFolderPath
+      ?? NSHomeDirectory()
+    let meta = LocalChatMeta(
+      agent: resolvedAgent,
+      modelID: prefs?.model(for: resolvedAgent.inAppKind),
+      thinking: LocalAgentThinkingLevel.from(inApp: prefs?.thinking),
+      workingFolderPath: defaultFolder,
+      fileAccess: prefs?.fileAccess.uiFileAccess ?? .noSandbox
+    )
     let initialTranscript = LocalAgentTranscript(meta: meta, items: [])
     transcripts[id] = initialTranscript
 
     let sourceWorkspace = app.currentWorkspace?.isAgents == true ? nil : app.currentWorkspace
-    let thread = AgentThread(
+    var thread = AgentThread(
       id: id,
-      kind: .outside,
-      agentName: agent.displayName,
+      kind: .local,
+      agentName: resolvedAgent.displayName,
       title: nil,
       sourceWorkspaceID: sourceWorkspace?.id,
       sourceProfileID: sourceWorkspace?.profileID,
       surface: surface,
       createdAt: now,
-      readAt: now,
-      usedAt: now,
-      transcript: initialTranscript.encoded(),
-      titleSource: .question
+      sourceIsPrivate: sourceWorkspace?.isPrivate
     )
+    thread.readAt = now
+    thread.usedAt = now
+    thread.transcript = runtime.ownsTranscriptPersistence ? nil : initialTranscript.encoded()
+    thread.titleSource = .provisional
 
     if surface == .hub {
       app.actions.openAgentThread(thread)
@@ -128,6 +152,8 @@ final class LocalAgentStore {
       app.library.addAgentThread(thread)
       activePanelThreadID = id
     }
+    runtime.configureThread(id, agent: resolvedAgent, workingFolder: URL(fileURLWithPath: meta.workingFolderPath),
+                            fileAccess: meta.fileAccess, modelID: meta.modelID, thinking: meta.thinking)
     notifyObservers(threadID: id)
     return app.library.agentThread(id) ?? thread
   }
@@ -158,6 +184,9 @@ final class LocalAgentStore {
     services?.library.updateAgentThread(threadID) {
       $0.agentName = agent.displayName
     }
+    runtime.configureThread(threadID, agent: agent,
+                            workingFolder: URL(fileURLWithPath: current.meta.workingFolderPath),
+                            fileAccess: current.meta.fileAccess, modelID: nil, thinking: current.meta.thinking)
     persistImmediately(threadID: threadID)
     notifyObservers(threadID: threadID)
   }
@@ -187,6 +216,9 @@ final class LocalAgentStore {
     guard !current.hasUserTurns, !isRunning(threadID) else { return }
     current.meta.workingFolderPath = url.path
     transcripts[threadID] = current
+    runtime.configureThread(threadID, agent: current.meta.agent, workingFolder: url,
+                            fileAccess: current.meta.fileAccess, modelID: current.meta.modelID,
+                            thinking: current.meta.thinking)
     persistImmediately(threadID: threadID)
     notifyObservers(threadID: threadID)
   }
@@ -196,6 +228,9 @@ final class LocalAgentStore {
     guard !current.hasUserTurns, !isRunning(threadID) else { return }
     current.meta.fileAccess = access
     transcripts[threadID] = current
+    runtime.configureThread(threadID, agent: current.meta.agent,
+                            workingFolder: URL(fileURLWithPath: current.meta.workingFolderPath),
+                            fileAccess: access, modelID: current.meta.modelID, thinking: current.meta.thinking)
     persistImmediately(threadID: threadID)
     notifyObservers(threadID: threadID)
   }
@@ -234,7 +269,7 @@ final class LocalAgentStore {
       thread.readAt = now
       if thread.title == nil, let provisional = AgentThread.provisionalTitle(trimmed) {
         thread.title = provisional
-        thread.titleSource = .question
+        thread.titleSource = .provisional
       }
     }
 
@@ -267,8 +302,25 @@ final class LocalAgentStore {
   }
 
   func retryLastTurn(threadID: UUID) {
-    guard let last = lastUserPrompt[threadID] else { return }
-    send(threadID: threadID, text: last.text, attachments: last.attachments)
+    if let last = lastUserPrompt[threadID] {
+      send(threadID: threadID, text: last.text, attachments: last.attachments)
+      return
+    }
+    let current = transcript(for: threadID)
+    for item in current.items.reversed() {
+      if case .user(_, let text, let records, _) = item {
+        let attachments = records.compactMap { rec -> LocalAgentAttachment? in
+          guard let path = rec.path else { return nil }
+          let url = URL(fileURLWithPath: path)
+          switch rec.kind {
+          case .picture: return LocalAgentAttachment(id: rec.id, kind: .picture(url: url, thumbnail: nil, name: rec.name))
+          case .file: return LocalAgentAttachment(id: rec.id, kind: .file(url: url, name: rec.name, detail: rec.detail))
+          }
+        }
+        send(threadID: threadID, text: text, attachments: attachments)
+        return
+      }
+    }
   }
 
   func resolveApproval(threadID: UUID, requestID: UUID, decision: LocalAgentApprovalDecision) {
@@ -293,6 +345,9 @@ final class LocalAgentStore {
         chatAllowedTools[threadID, default: []].insert(tool)
       } else if decision == .allowAlways {
         alwaysAllowedTools[agentName, default: []].insert(tool)
+        if let kind = InAppAgentKind(rawValue: agentName) {
+          services?.localAgents?.preferences.allowToolAlways(tool, for: kind)
+        }
       }
     }
 
@@ -327,6 +382,8 @@ final class LocalAgentStore {
     flushTasks[threadID] = nil
     activeRuns[threadID] = nil
     chatAllowedTools[threadID] = nil
+    lastUserPrompt[threadID] = nil
+    transcripts[threadID] = nil
     runtime.disposeThread(threadID)
   }
 
@@ -398,8 +455,10 @@ final class LocalAgentStore {
 
     case .approvalRequested(let req):
       guard activeRuns[threadID] == req.runID else { return }
-      let agentKey = transcript(for: threadID).meta.agent.rawValue
-      if alwaysAllowedTools[agentKey]?.contains(req.toolName) == true {
+      let uiAgent = transcript(for: threadID).meta.agent
+      let agentKey = uiAgent.rawValue
+      let isPersistedAlways = services?.localAgents?.preferences.isToolAlwaysAllowed(req.toolName, for: uiAgent.inAppKind) == true
+      if alwaysAllowedTools[agentKey]?.contains(req.toolName) == true || isPersistedAlways {
         mutateAssistantItem(threadID: threadID, itemID: assistantItemID) { segments, _ in
           segments.append(.approval(id: UUID(), request: req, decision: .allowAlways, expired: false))
         }
@@ -551,6 +610,7 @@ final class LocalAgentStore {
   private func persistImmediately(threadID: UUID) {
     flushTasks[threadID]?.cancel()
     flushTasks[threadID] = nil
+    guard !runtime.ownsTranscriptPersistence else { return }
     guard let current = transcripts[threadID], let encoded = current.encoded() else { return }
     services?.library.updateAgentThread(threadID) { thread in
       thread.transcript = encoded
