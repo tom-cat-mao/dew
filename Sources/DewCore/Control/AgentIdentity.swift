@@ -42,6 +42,22 @@ public struct AgentIdentity: Sendable, Hashable, Codable {
     return dewAgent(process: AgentSession(pid: pid, started: started))
   }()
 
+  /// Local agents Dew hosts itself (`pi`, `dsh`): their keys start with this prefix so they never share grants,
+  /// styling or the outside-agent switch with Dew Agent or an external agent.
+  public static let inAppKeyPrefix = "inapp:"
+
+  /// Whether this is a local agent run Dew started in-process (`inapp:pi`, `inapp:dsh`).
+  public var isInApp: Bool { kind == .agent && key.hasPrefix(Self.inAppKeyPrefix) }
+
+  /// The identity of one local-agent chat run. `session` is the runtime process (for dsh, the shared ACP process; the
+  /// chat itself is `run`, so "this session" is chat-scoped in `AgentGrants`).
+  public static func inApp(kind: InAppAgentKind, session: AgentSession, run: String, runTitle: String? = nil) -> AgentIdentity {
+    var identity = AgentIdentity(name: kind.displayName, key: kind.grantKey, kind: .agent, session: session,
+                                 sessionKind: .own, bundleIdentifier: nil, signer: nil, run: run)
+    identity.runTitle = runTitle
+    return identity
+  }
+
   public var kind: Kind
   /// The process whose lifetime is "this session" (`AgentSession`).
   public var session: AgentSession

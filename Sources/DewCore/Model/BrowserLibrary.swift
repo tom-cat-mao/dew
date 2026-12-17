@@ -111,6 +111,13 @@ public final class BrowserLibrary {
   /// (a first send still waiting isn't). The hub's New chat keeps its row while it is
   /// (`AgentHub.isNewChat`). Nil without Dew Agent.
   @ObservationIgnored public var agentThreadIsLive: (@MainActor (UUID) -> Bool)?
+  /// Other owners with a live chat in a thread (local agents, for instance), by name.
+  @ObservationIgnored public var agentThreadIsLiveObservers: [String: @MainActor (UUID) -> Bool] = [:]
+  /// Whether Dew Agent or any observer says something lives in `id` right now.
+  public func isAgentThreadLive(_ id: UUID) -> Bool {
+    if agentThreadIsLive?(id) == true { return true }
+    return agentThreadIsLiveObservers.values.contains { $0(id) }
+  }
   /// Others told about the same threads leaving, by owner (`DewCommands`: an outside agent's session ends with its thread).
   @ObservationIgnored public var agentThreadsLeftObservers: [String: @MainActor ([UUID]) -> Void] = [:]
   /// Told about threads brought back from Archived (Undo, Unarchive), by owner.

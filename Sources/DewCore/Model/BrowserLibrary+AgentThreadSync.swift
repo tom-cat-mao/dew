@@ -25,6 +25,7 @@ extension BrowserLibrary {
   /// source that's missing or not checked (a thread kept before this was) keeps it here. Never one taken back
   /// (`retiredAgentThreads`), nor one whose source is private now.
   public func agentThreadSyncs(_ thread: AgentThread) -> Bool {
+    guard thread.kind != .local else { return false }
     guard retiredAgentThreads[thread.id] == nil else { return false }
     if thread.isRemote { return true }
     return thread.sourceIsPrivate == false && agentSourceIsEligible(thread)
@@ -70,7 +71,7 @@ extension BrowserLibrary {
   /// another Mac) is marked so for good and taken back (`retireAgentThread`) if it may have gone up. Recorded, so the
   /// rows say so.
   public func settleAgentThreadSync(device: String, deviceName: String, now: Date = Date()) {
-    for thread in agentThreads where !thread.isRemote && retiredAgentThreads[thread.id] == nil {
+    for thread in agentThreads where !thread.isRemote && thread.kind != .local && retiredAgentThreads[thread.id] == nil {
       if agentSourceIsPrivate(thread) {
         markAgentThreadPrivate(thread, now: now)
         continue

@@ -137,6 +137,10 @@ public struct AgentGrant: Codable, Hashable, Sendable, Identifiable {
   public var everySite: Bool
   /// What the person saw it called: a workspace's name for `.workspace` (its id is `site`).
   public var title: String?
+  /// For a local in-app agent (and only there): the chat run this answer lasts for. Nil means every run of the agent
+  /// (an "Always") or a legacy answer. `AgentGrantStore` checks this run is still alive before using a session/once
+  /// answer, so two dsh chats sharing one ACP process never share "this session".
+  public var run: String?
   public var created: Date
   /// Who signed the agent or app when it was answered (`AgentIdentity.signer`). Only said, in Settings, to tell apart two
   /// agents of the same name; what the answer applies to is `agentKey`, which is bound to the signer already.
@@ -152,10 +156,10 @@ public struct AgentGrant: Codable, Hashable, Sendable, Identifiable {
 
   public init(agentKey: String, agentName: String, site: String, scope: Scope, allowed: Bool, kind: Kind = .control,
               everySite: Bool = false, title: String? = nil, created: Date = Date(), signer: CodeSigner? = nil,
-              keyVersion: Int = AgentGrant.currentKeyVersion) {
+              keyVersion: Int = AgentGrant.currentKeyVersion, run: String? = nil) {
     self.agentKey = agentKey; self.agentName = agentName; self.site = site; self.scope = scope; self.allowed = allowed
     self.kind = kind; self.everySite = everySite && allowed && kind == .control; self.title = title; self.created = created
-    self.signer = signer; self.keyVersion = keyVersion
+    self.signer = signer; self.keyVersion = keyVersion; self.run = run
   }
 
   public init(from decoder: Decoder) throws {
@@ -168,7 +172,8 @@ public struct AgentGrant: Codable, Hashable, Sendable, Identifiable {
               title: try c.decodeIfPresent(String.self, forKey: .title),
               created: try c.decode(Date.self, forKey: .created),
               signer: try c.decodeIfPresent(CodeSigner.self, forKey: .signer),
-              keyVersion: try c.decodeIfPresent(Int.self, forKey: .keyVersion) ?? 1)
+              keyVersion: try c.decodeIfPresent(Int.self, forKey: .keyVersion) ?? 1,
+              run: try c.decodeIfPresent(String.self, forKey: .run))
   }
 
   /// An answer given to an app by its bundle id alone, before keys were bound to signers: it may have been a copy's that
@@ -204,10 +209,11 @@ public struct AgentGrant: Codable, Hashable, Sendable, Identifiable {
   }
 
   public var id: String {
+    let runPart = run.map { "|run:\($0)" } ?? ""
     switch scope {
-    case .always: return "\(agentKey)|\(target)|always"
-    case .session(let s): return "\(agentKey)|\(target)|\(s.pid)@\(s.started)"
-    case .once(let s, _): return "\(agentKey)|\(target)|once|\(s.pid)@\(s.started)"
+    case .always: return "\(agentKey)\(runPart)|\(target)|always"
+    case .session(let s): return "\(agentKey)\(runPart)|\(target)|\(s.pid)@\(s.started)"
+    case .once(let s, _): return "\(agentKey)\(runPart)|\(target)|once|\(s.pid)@\(s.started)"
     }
   }
 
@@ -218,8 +224,9 @@ public struct AgentGrant: Codable, Hashable, Sendable, Identifiable {
     }
   }
 
-  /// Still in force: a session's process is still running, a once hasn't run out.
-  func isCurrent(now: Date, isAlive: (AgentSession) -> Bool) -> Bool {
+  /// Still in force: a session's process is still running (and its chat run, when chat-scoped), a once hasn't run out.
+  func isCurrent(now: Date, isAlive: (AgentSession) -> Bool, isRunAlive: (String) -> Bool = { _ in true }) -> Bool {
+    if let run, !isRunAlive(run) { return false }
     switch scope {
     case .always: return true
     case .session(let s): return isAlive(s)
@@ -231,6 +238,7 @@ public struct AgentGrant: Codable, Hashable, Sendable, Identifiable {
     // Allowed on every site covers a workspace too: there's nothing more a workspace's pages could reach.
     let covers = self.kind == kind || everySite && allowed && kind == .workspace
     guard agentKey == agent.key, covers, everySite || self.site == site else { return false }
+    if let run, run != agent.run { return false }
     return session.map { $0 == agent.session } ?? true
   }
 }
@@ -273,13 +281,17 @@ public final class AgentGrantStore {
   @ObservationIgnored private var kept: [JSONValue] = []
   @ObservationIgnored private let seal: DewAgentAutoModeSeal?
   @ObservationIgnored private let isAlive: (AgentSession) -> Bool
+  @ObservationIgnored private let isRunAlive: (String) -> Bool
   @ObservationIgnored private let now: () -> Date
 
-  /// `seal`: what seals the file (the app's always has one; nil only in tests).
-  public init(file: URL?, seal: DewAgentAutoModeSeal? = nil, isAlive: @escaping (AgentSession) -> Bool, now: @escaping () -> Date = Date.init) {
+  /// `seal`: what seals the file (the app's always has one; nil only in tests). `isRunAlive` tells whether a local
+  /// agent's chat run still exists (for chat-scoped "this session" answers when dsh sessions share one process).
+  public init(file: URL?, seal: DewAgentAutoModeSeal? = nil, isAlive: @escaping (AgentSession) -> Bool,
+              isRunAlive: @escaping (String) -> Bool = { _ in true }, now: @escaping () -> Date = Date.init) {
     self.file = file
     self.seal = seal
     self.isAlive = isAlive
+    self.isRunAlive = isRunAlive
     self.now = now
     if let file {
       let data = try? Data(contentsOf: file)
@@ -340,7 +352,8 @@ public final class AgentGrantStore {
     let now = now()
     let noEverySite = AgentSite.isPasswordManager(site) || agent.isUnverifiedAgent
     let current = grants.filter {
-      $0.applies(to: agent, site: site, kind: kind) && $0.isCurrent(now: now, isAlive: isAlive) && !(noEverySite && $0.everySite && $0.allowed)
+      $0.applies(to: agent, site: site, kind: kind) && $0.isCurrent(now: now, isAlive: isAlive, isRunAlive: isRunAlive)
+        && !(noEverySite && $0.everySite && $0.allowed)
     }
     if current.contains(where: { !$0.allowed }) { return .denied }
     if current.contains(where: { $0.allowed && !Self.isOnce($0) }) { return .allowed }
@@ -359,9 +372,16 @@ public final class AgentGrantStore {
   /// "Don't allow", a late "Allow once"). An allow on every site also takes back the agent's "Don't allow"s it covers
   /// (sites' and workspaces'): this session's, or every session's for an "Always".
   public func record(_ grant: AgentGrant, session: AgentSession) {
-    grants.removeAll { $0.agentKey == grant.agentKey && $0.target == grant.target && ($0.session == nil || $0.session == session) }
+    grants.removeAll {
+      $0.agentKey == grant.agentKey && $0.target == grant.target
+        && (grant.run == nil || $0.run == grant.run || $0.run == nil)
+        && ($0.session == nil || $0.session == session)
+    }
     if grant.everySite {
-      grants.removeAll { $0.agentKey == grant.agentKey && $0.kind != .tools && !$0.allowed && (grant.session == nil || $0.session == session) }
+      grants.removeAll {
+        $0.agentKey == grant.agentKey && $0.kind != .tools && !$0.allowed
+          && (grant.run == nil || $0.run == grant.run) && (grant.session == nil || $0.session == session)
+      }
     }
     grants.append(grant)
     save(withdrawing: grant.agentKey, site: grant.site)
@@ -406,7 +426,7 @@ public final class AgentGrantStore {
   public func prune() {
     let now = now()
     let before = grants.count
-    grants.removeAll { !$0.isCurrent(now: now, isAlive: isAlive) }
+    grants.removeAll { !$0.isCurrent(now: now, isAlive: isAlive, isRunAlive: isRunAlive) }
     if grants.count != before { save() }
   }
 

@@ -2353,7 +2353,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let grantsSeal = DewAgentAutoModeSeal(store: Self.sealStore(options: options, name: AgentGrantStore.sealName.token),
                                           purpose: AgentGrantStore.sealName.purpose)
     let store = AgentGrantStore(file: options.resolvedUserDataDirectory.appendingPathComponent(AgentGrantStore.fileName), seal: grantsSeal,
-                                isAlive: { $0.isAlive(in: table) })
+                                isAlive: { $0.isAlive(in: table) },
+                                isRunAlive: { [weak self] run in
+      MainActor.assumeIsolated {
+        guard let id = UUID(uuidString: run), let thread = self?.appState?.library.agentThread(id) else { return false }
+        return thread.archivedAt == nil
+      }
+    })
     AgentGrantStore.current = store
     // Dew Agent's and outside agents' files: Use your files' folders and logs, attached and sent copies, kept per
     // account in its data folder (`options.dataDirectory`, read each time: an account switch moves it).
@@ -2383,7 +2389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     permissions.present = { [weak self, weak permissions] question in
       // An outside agent's ask in its session's chat in Agents, as its other asks are; never the box
       // (`threadIsKept` was checked as it opened).
-      if question.threadID != nil {
+      if question.threadID != nil, AppExtras.commandLineStart != nil {
         if let app = self?.appState, let permissions {
           AppExtras.commandLineStart?.openThreadAsk(question, permissions: permissions, app: app)
         }
@@ -2417,6 +2423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     services.commandLine = server
     server.update()
+    let localAgents = LocalAgentService(commands: commands, permissions: permissions,
+                                        dataDirectory: services.dataDirectory, defaults: services.defaults)
+    services.localAgents = localAgents
+    localAgents.recoverInterruptedThreads()
     // The update's restart is over: this is the new Dew (`DewWire.markUpdating`). Once per launch: an account switch
     // later in this process must not take down a Restart's mark.
     if !Self.updatingMarkCleared {
@@ -2442,6 +2452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     Self.quitLog.notice("quit: will terminate")
     PowerOffQuit.answerHeld()
     services?.commandLine?.stop()
+    services?.localAgents?.shutdown()
     QuitMarks.mark("quit.commandLineStopped")
     // A quit that came here without `applicationShouldTerminate` is still a quit, not a crash: agents' runs saved and
     // stopped, a Connect T3 Code still waiting revoked, Send to Agent's crops deleted.

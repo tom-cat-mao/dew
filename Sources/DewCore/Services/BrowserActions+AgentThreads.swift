@@ -258,6 +258,7 @@ extension BrowserActions {
     }
     let archiving = threads.map(\.id)
     onAgentThreadsStopping?(archiving)
+    for observe in agentThreadsStoppingObservers.values { observe(archiving) }
     let now = agentClock()
     if let hub { stepHubOff(Set(archiving), in: hub) }
     for id in archiving {
@@ -357,6 +358,7 @@ extension BrowserActions {
   public func deleteAgentThread(_ id: UUID, retire: Bool = true) {
     guard let thread = library.agentThread(id) else { return }
     onAgentThreadsStopping?([id])
+    for observe in agentThreadsStoppingObservers.values { observe([id]) }
     let hub = library.workspaces.first(where: \.isAgents)
     if let hub { stepHubOff([id], in: hub) }
     let pages = hub.map { agentThreadPages(id, in: $0) } ?? []
@@ -376,7 +378,7 @@ extension BrowserActions {
   /// chat: deleted rather than archived, with nothing to undo.
   func agentThreadIsDiscardable(_ thread: AgentThread) -> Bool {
     let hub = library.workspaces.first(where: \.isAgents)
-    return thread.isEmpty && agentThreadIsLive?(thread.id) != true
+    return thread.isEmpty && !isAgentThreadLive(thread.id)
       && !(hub.map { agentThreadPages(thread.id, in: $0).contains { $0.dewPage != .agentThread } } ?? false)
   }
 

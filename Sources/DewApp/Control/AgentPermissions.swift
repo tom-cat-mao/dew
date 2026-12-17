@@ -227,6 +227,12 @@ final class AgentPermissions {
   /// long as its run does. The time limits are for outside agents' tools.
   static func isDewAgent(_ agent: AgentIdentity) -> Bool { agent.key == AgentIdentity.dewAgentKey }
 
+  /// A local agent Dew hosts itself (pi/dsh): user-started in a chat, so its site question waits with the run instead of
+  /// the 60 s outside-agent limit. It still uses the per-site cards and the chat/run scoping.
+  static func isInAppAgent(_ agent: AgentIdentity) -> Bool { agent.isInApp }
+
+  private static func waitsWithRun(_ agent: AgentIdentity) -> Bool { isDewAgent(agent) || isInAppAgent(agent) }
+
   enum Outcome: Equatable {
     case allowed
     case denied
@@ -260,7 +266,7 @@ final class AgentPermissions {
       $0.agent.key == agent.key && $0.site == site && $0.kind == kind && $0.threadID == thread
         && ($0.agent.session == agent.session || $0.agent.sessionKind == .none && agent.sessionKind == .none)
     } ?? open(agent, site, kind, title, thread)
-    let limit = Self.isDewAgent(agent) ? "" : " (up to \(Int(Self.waitLimit)) s)"
+    let limit = Self.waitsWithRun(agent) ? "" : " (up to \(Int(Self.waitLimit)) s)"
     notice("waiting for the person to let \(agent.name) \(AgentQuestion.wants(kind, site, title: title, toAgent: true)): Dew is asking them\(limit)")
     return await wait(on: question, run: agent.run)
   }
@@ -294,8 +300,12 @@ final class AgentPermissions {
                       everySite: Bool, allowsEverySite: Bool, lasts: Bool, waitedFor: Bool) {
     let everySite = everySite && allowsEverySite && (answer == .session || answer == .always)
     func grant(_ scope: AgentGrant.Scope, allowed: Bool = true) {
+      // Always is for the whole local agent; a chat-scoped answer (This session, Once) carries the run so two dsh chats
+      // sharing one ACP process never share it.
+      var run: String?
+      if case .always = scope { run = nil } else if agent.isInApp { run = agent.run }
       store.record(AgentGrant(agentKey: agent.key, agentName: agent.name, site: site, scope: scope, allowed: allowed,
-                              kind: kind, everySite: everySite, title: title, signer: agent.signer),
+                              kind: kind, everySite: everySite, title: title, signer: agent.signer, run: run),
                    session: agent.session)
     }
     // A caller with no lasting process (`AgentIdentity.SessionKind.none`) gets no answer that outlives this question.
@@ -473,7 +483,7 @@ final class AgentPermissions {
         question.waiterRuns.append((id, run))
         question.withdrawal?.cancel()
         question.withdrawal = nil
-        guard !Self.isDewAgent(question.agent) else { return }
+        guard !Self.waitsWithRun(question.agent) else { return }
         Task { @MainActor [weak self, weak question] in
           try? await Task.sleep(for: .seconds(Self.waitLimit))
           if let question { self?.stopWaiting(id, on: question) }
@@ -498,7 +508,7 @@ final class AgentPermissions {
   private func scheduleWithdrawal(of question: AgentAsk) {
     guard !question.isWaitedFor, isOpen(question), question.withdrawal == nil else { return }
     // Dew Agent's run stopped (Stop, its chat ended): its question goes with it, at once.
-    if question is AgentFileQuestion || Self.isDewAgent(question.agent) { return close(question) }
+    if question is AgentFileQuestion || Self.waitsWithRun(question.agent) { return close(question) }
     question.withdrawal = Task { @MainActor [weak self, weak question] in
       try? await Task.sleep(for: .seconds(Self.openWithoutWaiters))
       guard !Task.isCancelled, let question, !question.isWaitedFor else { return }

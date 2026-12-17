@@ -70,6 +70,8 @@ final class AppServices {
   @ObservationIgnored private var creditWakeObserver: (any NSObjectProtocol)?
   /// The `dew` command line tool's socket (`AppDelegate.startCommandLineControl`).
   @ObservationIgnored var commandLine: DewControlServer?
+  /// Local agent runs hosted in this app (pi/dsh), created with the command line control after the window is up.
+  @ObservationIgnored var localAgents: LocalAgentService?
   /// Live sync (`AppState+Sync.swift`). Observed: it's installed after the windows first draw (`later.service`), and the
   /// sidebar's encrypted sync cards (the recovery code nudge, another device's request) read it. Set once, so it costs
   /// nothing.
@@ -685,6 +687,8 @@ final class AppServices {
     if let activityMonitor { NSEvent.removeMonitor(activityMonitor) }
     activityMonitor = nil
     commandLine?.stop()
+    localAgents?.shutdown()
+    localAgents = nil
     liveSync?.stop()
     hindsight?.stop()
     hints?.stop(quitting: false)
@@ -711,6 +715,7 @@ final class AppServices {
     liveSync = nil
     updater = nil
     commandLine = nil
+    localAgents = nil
     AppExtras.core?.letGo(self)
     onboarding = nil
     hints = nil

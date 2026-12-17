@@ -163,8 +163,10 @@ extension DewCommands {
 
   /// Where the caller's ask goes: its hub session's chat while that's kept and not archived (`sessionThread`), nil for
   /// the front window's dialog (no session, or a session of a workspace). A hub session whose chat is gone is refused.
+  /// A local in-app agent's ask goes to its own chat thread.
   func askThread() throws -> UUID? {
-    try AppExtras.commandLine?.askThread(self)
+    if let context = Self.localAgentContext { return context.threadID }
+    return try AppExtras.commandLine?.askThread(self)
   }
 
   /// Answering a question a page asked (its alert, its request for the camera) acts on that page's site.

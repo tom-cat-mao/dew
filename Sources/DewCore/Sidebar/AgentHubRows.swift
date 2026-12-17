@@ -90,7 +90,7 @@ public enum AgentHub {
   /// chat either (words, a setup run in it: `BrowserLibrary.agentThreadIsLive`), and no page opened under its
   /// chat (a page there keeps its row, so the page has one too).
   public static func isNewChat(_ thread: AgentThread, in workspace: Workspace) -> Bool {
-    guard thread.isUnstartedHubChat, workspace.library?.agentThreadIsLive?(thread.id) != true else { return false }
+    guard thread.isUnstartedHubChat, workspace.library?.isAgentThreadLive(thread.id) != true else { return false }
     guard let chat = thread.tabID else { return true }
     return !workspace.tabs.contains { $0.parent?.id == chat }
   }

@@ -101,7 +101,8 @@ public final class AgentPanelMemory {
   /// lead's row stands for it, as in the hub), and not one with nothing in it. Chats aren't tied to a workspace: where it
   /// started, the hub or a workspace private now, doesn't matter.
   public nonisolated static func isListed(_ thread: AgentThread) -> Bool {
-    thread.archivedAt == nil && !thread.isRemote && thread.kind == .dewAgent && thread.leadID == nil && !thread.isEmpty
+    thread.archivedAt == nil && !thread.isRemote && (thread.kind == .dewAgent || thread.kind == .local)
+      && thread.leadID == nil && !thread.isEmpty
   }
 
   /// Used less than `resumeWindow` before `now`, and not after it (a clock set back, a time from another Mac): an

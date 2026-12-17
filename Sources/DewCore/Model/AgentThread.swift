@@ -14,12 +14,15 @@ public struct AgentThread: Identifiable, Equatable, Sendable {
     case dewAgent
     /// Claude Code, Codex, T3 Code… through `dew`.
     case outside
+    /// A local agent Dew hosts itself: pi or dsh, one chat run per thread. Stays on this Mac; never syncs.
+    case local
 
     /// Dew Agent's earlier id, stored and synced before sync format 2 (`EarlierNames.agentID`), reads as `.dewAgent`.
     public init?(rawValue: String) {
       switch rawValue {
       case "dewAgent": self = .dewAgent
       case "outside": self = .outside
+      case "local": self = .local
       default:
         guard EarlierNames.matches(rawValue, EarlierNames.agentID) else { return nil }
         self = .dewAgent
@@ -190,8 +193,8 @@ public struct AgentThread: Identifiable, Equatable, Sendable {
   /// unless its chat is live or a page opened under it (`BrowserActions.archiveAgentThreads`).
   public var isEmpty: Bool {
     // Another Mac's thread is that Mac's to throw away: deleting it here would retire it for the whole account (part 4).
-    !isRemote && kind == .dewAgent && sessionID == nil && transcript == nil && lastMessageAt == nil && lastActivityAt == nil && state == .idle
-      && runID == nil && pendingRequest == nil && folderID == nil && titleSource != .person
+    !isRemote && (kind == .dewAgent || kind == .local) && sessionID == nil && transcript == nil && lastMessageAt == nil
+      && lastActivityAt == nil && state == .idle && runID == nil && pendingRequest == nil && folderID == nil && titleSource != .person
   }
 
   /// The hub's New chat before its first question (New chat is selected; the first question makes the chat and its
@@ -200,8 +203,8 @@ public struct AgentThread: Identifiable, Equatable, Sendable {
   /// (`SidebarRowsBuilder.hubBase`), and it doesn't go up to the account until then (`LiveAgentThreads`). Never another
   /// Mac's: its record leaves out what would tell (a job worker's lead, its folder), so it always keeps its row.
   public var isUnstartedHubChat: Bool {
-    !isRemote && kind == .dewAgent && surface == .hub && leadID == nil && sessionID == nil && transcript == nil && lastMessageAt == nil
-      && lastActivityAt == nil && state == .idle && runID == nil && pendingRequest == nil && folderID == nil
+    !isRemote && (kind == .dewAgent || kind == .local) && surface == .hub && leadID == nil && sessionID == nil && transcript == nil
+      && lastMessageAt == nil && lastActivityAt == nil && state == .idle && runID == nil && pendingRequest == nil && folderID == nil
       && titleSource != .person && archivedAt == nil
   }
 
