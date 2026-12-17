@@ -1,10 +1,10 @@
 import Foundation
 
-/// Same-origin idle renderer sharing: what the app considers safe to share, and the Chromium launch switches for the
-/// A/B / memory-profile arm. Chromium's `--process-per-site` is launch-wide, so per-page exclusions are expressed as
-/// protected origins (`--isolate-origins`) and, at runtime, critical pages (visible, audible, playing video, recording,
-/// agent-active) are never counted as sharing candidates. `automatic` leaves the existing process-per-site-instance
-/// model untouched.
+/// A/B-only renderer-sharing classification and launch switches. Chromium's `--process-per-site` is launch-wide and
+/// stock CEF cannot enforce per-page exclusions for visible, audible, private, agent-active or otherwise critical pages;
+/// this policy therefore stays off in every production profile and is enabled only by the explicit `DEW_RENDERER_SHARING`
+/// A/B opt-in. `plan` classifies pages and processes for diagnostics/future engine work, not as an enforcement guarantee
+/// for the launch-wide switch. The default process-per-site-instance model stays untouched in production.
 public enum RendererSharingPolicy {
   public struct Page: Sendable, Equatable {
     public var id: UUID
@@ -65,7 +65,8 @@ public enum RendererSharingPolicy {
 
   public struct Decision: Sendable, Equatable {
     public var groups: [Group]
-    /// Pages that must keep a process of their own, with why.
+    /// Pages the advisory plan classes as critical, with why. Stock CEF's launch-wide `--process-per-site` switch does
+    /// not enforce these per-page exclusions; they are only hints for diagnostics or an engine that supports them.
     public var excluded: [UUID: String]
     /// Process ids that are critical and must not be suspended or merged.
     public var criticalPIDs: [Int32]
@@ -105,9 +106,10 @@ public enum RendererSharingPolicy {
     return Decision(groups: groups, excluded: excluded, criticalPIDs: criticalPIDs)
   }
 
-  /// The Chromium launch switches for same-origin sharing. `requested` comes from the memory profile or the A/B
-  /// `DEW_RENDERER_SHARING` switch; `DEW_ENGINE_NO_RENDERER_SHARING` always forces it off. Critical origins are kept
-  /// isolated with Chromium's `--isolate-origins`.
+  /// The Chromium launch switches for the explicit A/B renderer-sharing arm. `requested` comes from
+  /// `DEW_RENDERER_SHARING` (never from a memory profile); `DEW_ENGINE_NO_RENDERER_SHARING` always forces it off.
+  /// `--isolate-origins` can keep explicitly listed origins in their own processes, but it cannot honor the advisory
+  /// plan's per-page critical/private/agent/audible exclusions.
   public static func engineSwitches(requested: Bool, criticalOrigins: [String] = [],
                                     environment: [String: String] = ProcessInfo.processInfo.environment) -> [String: String?] {
     guard requested, environment["DEW_ENGINE_NO_RENDERER_SHARING"] == nil else { return [:] }

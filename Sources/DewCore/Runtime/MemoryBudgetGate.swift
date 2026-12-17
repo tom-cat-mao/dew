@@ -50,13 +50,14 @@ public struct MemoryBudgetGate: Sendable, Equatable {
     return footprintBytes > budget(forWindow: windowID, windowCount: windowCount)
   }
 
-  /// Whether a discard with `reason` may proceed. `automatic` (gate off) allows all; critical pressure always allows.
-  /// With gating on, the app or the page's window must be over budget. Protection checks (visible, playing, audible,
+  /// Whether a discard with `reason` may proceed. `automatic` (gate off) allows all; macOS memory warnings and
+  /// critical pressure always allow and bypass explicit app budgets. With gating on, the app or the page's window must
+  /// be over budget for the app-budget and automatic discard paths. Protection checks (visible, playing, audible,
   /// recording, agent-active, edits, downloads…) stay with `SuspensionPolicy` and are re-checked by the runtime before
   /// freeing the page.
   public func allows(_ reason: DiscardReason, appFootprintBytes: UInt64, windowID: UUID? = nil,
                      windowFootprintBytes: UInt64? = nil, windowCount: Int = 1) -> Bool {
-    if reason == .pressureCritical { return true }
+    if reason == .pressureWarning || reason == .pressureCritical { return true }
     guard perWindowGatingEnabled else { return true }
     if appFootprintBytes > appBudgetBytes { return true }
     if let windowID, let windowFootprintBytes, windowFootprintBytes > budget(forWindow: windowID, windowCount: windowCount) {

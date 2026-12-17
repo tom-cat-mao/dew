@@ -443,8 +443,8 @@ public enum DewSettings {
   }
 
   /// Settings › Advanced "Memory profile" (`MemoryProfile`): automatic follows this Mac's memory; low memory and
-  /// balanced cap the budget and turn on per-window gating, idle suspension and same-origin renderer sharing. This
-  /// Mac's own, as Unload after is.
+  /// balanced cap the budget and turn on per-window gating and idle window suspension. Renderer sharing stays off in
+  /// every profile (A/B-only opt-in). This Mac's own, as Unload after is.
   static var memoryProfile: DewSetting {
     var setting = DewSetting("memory-profile", section: "Advanced", title: "Memory profile",
                              kind: .choice(MemoryProfile.allCases.map(\.name)),

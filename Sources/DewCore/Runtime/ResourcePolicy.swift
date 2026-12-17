@@ -58,15 +58,17 @@ public struct ResourcePolicy: Sendable, Equatable {
   /// Seconds a hidden window's pages may stay loaded once the window is idle and not showing; nil keeps the existing
   /// "Unload after" policy only.
   public var idleWindowSuspensionSeconds: TimeInterval?
-  /// Seconds a nonessential, explicitly registered process may be idle before suspension; nil when process suspension
-  /// is off. Chromium's own helpers are never registered here: they are managed by Chromium's process model.
+  /// Kept for source compatibility with callers that inspect the policy. Always nil: process suspension (SIGSTOP) is
+  /// disabled in production until a full allowlist with resume-on-quit and event-triggered resume is wired; no process
+  /// is signaled.
   public var idleProcessSuspensionSeconds: TimeInterval?
   /// Extra wait after the first frame before nonessential startup work (history prewarm, flight recorder load) starts.
   public var nonessentialStartupDelay: TimeInterval
   /// How long the chrome may hold the restored tab's first paint (and a cold-launch external link) before showing.
   public var firstPageWaitLimit: TimeInterval
-  /// Request Chromium's same-site renderer sharing (`process-per-site`). Off in `automatic`, preserving the existing
-  /// process-per-site-instance model; only an explicit memory profile or the A/B environment switch turns it on.
+  /// Request Chromium's same-site renderer sharing (`process-per-site`). Off in every profile by default, preserving the
+  /// existing process-per-site-instance model. Only the explicit A/B environment opt-in (`DEW_RENDERER_SHARING=1`)
+  /// turns it on: the launch-wide switch cannot honor per-page critical/private/agent/audible exclusions.
   public var rendererSharingEnabled: Bool
 
   public init(profile: MemoryProfile, tier: MemoryTier, physicalMemoryBytes: UInt64, appBudgetBytes: UInt64,
@@ -211,12 +213,8 @@ public enum ResourceProfileCenter {
     case .lowMemory: idleWindow = 300
     case .balanced: idleWindow = 900
     }
-    let idleProcess: TimeInterval?
-    switch profile {
-    case .automatic, .unrestricted: idleProcess = nil
-    case .lowMemory: idleProcess = 300
-    case .balanced: idleProcess = 900
-    }
+    // Process suspension stays disabled for every profile; no production path signals processes.
+    let idleProcess: TimeInterval? = nil
     var startupDelay: TimeInterval
     switch profile {
     case .automatic, .unrestricted: startupDelay = 0
@@ -233,19 +231,17 @@ public enum ResourceProfileCenter {
       default: return nil
       }
     }
-    let sharing = sharingFromEnv ?? (profile == .lowMemory || profile == .balanced)
+    // Never derive renderer sharing from a profile: `--process-per-site` is launch-wide and cannot exclude critical
+    // pages per page. It is an explicit A/B-only opt-in.
+    let sharing = sharingFromEnv ?? false
     let effectiveIdleWindow: TimeInterval?
     if let raw = environment["DEW_IDLE_SUSPENSION_SECONDS"], let seconds = TimeInterval(raw), seconds >= 0 {
       effectiveIdleWindow = seconds == 0 ? nil : seconds
     } else {
       effectiveIdleWindow = idleWindow
     }
-    let effectiveIdleProcess: TimeInterval?
-    if let raw = environment["DEW_IDLE_PROCESS_SUSPENSION_SECONDS"], let seconds = TimeInterval(raw), seconds >= 0 {
-      effectiveIdleProcess = seconds == 0 ? nil : seconds
-    } else {
-      effectiveIdleProcess = idleProcess
-    }
+    // The process-suspension environment hook is not honored while production signaling is disabled.
+    let effectiveIdleProcess = idleProcess
     // `now` is accepted for callers that derive deadlines; no derived field depends on it yet.
     _ = now
     return ResourcePolicy(

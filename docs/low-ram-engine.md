@@ -101,25 +101,30 @@ the Mac's physical memory, and apply to already-open windows when changed (`Reso
   critical events still pass straight through. A/B: `DEW_MEMORY_PROFILE` (`automatic`, `low-memory`, `balanced`,
   `unrestricted`), `DEW_MEMORY_HYSTERESIS_MIB`, `DEW_MEMORY_SAMPLE_SECONDS`.
 - **Budget gating and protections** (`MemoryBudgetGate`, `SuspensionPolicy`): explicit memory-saving profiles gate the
-  existing pressure, suspension, closed-window and idle-window discard paths on the app budget or the page's window
-  share. Visible, playing audio/video, audible, recording, agent-active, edited, popup, download, PiP and keep-loaded
-  pages stay under the existing protections, re-checked before each automatic free.
+  app-budget pressure, suspension, closed-window and idle-window discard paths on the app budget or the page's window
+  share. macOS memory warnings and critical pressure bypass explicit app budgets. Visible (including visible non-key
+  windows), playing audio/video, audible, recording, agent-active (including live local-agent-owned pages between tool
+  calls), edited, popup, download, PiP and keep-loaded pages stay under the existing protections, re-checked before each
+  automatic free. Skipped idle-window work retries when conditions change, and closed-window work denied by the budget
+  gate waits for a footprint/gate change instead of waking repeatedly.
 - **Idle window suspension** (`IdleSuspensionController`): idle, nonessential windows free their hidden pages through
   the existing suspension path after the profile's threshold; input, window showing, app activation, media, recording
-  and agent activity resume immediately. Process suspension is limited to explicitly registered nonessential processes
-  through `IdleProcessSignaling` and always excludes the allowlisted browser, GPU, network, audio, extension and agent
-  roles; Chromium's helpers are not registered or signaled. A/B: `DEW_IDLE_SUSPENSION_SECONDS`,
-  `DEW_IDLE_PROCESS_SUSPENSION_SECONDS`.
+  and agent activity resume immediately. Process suspension (SIGSTOP/SIGCONT) is disabled in production: no process is
+  registered or signaled, and Chromium's helpers stay under Chromium's process model. A/B:
+  `DEW_IDLE_SUSPENSION_SECONDS`.
 - **Startup**: nonessential work (history index/prewarm, flight-recorder load) waits the profile's startup deferral
   after the first frame; restored-tab and cold-launch external-link gates use the same first-page wait budget (0.45 s
   by default). A/B: `DEW_STARTUP_DEFER_MS`, `DEW_FIRST_PAGE_WAIT_MS`.
-- **Same-origin renderer sharing** (`RendererSharingPolicy`): explicit memory-saving profiles request Chromium's
-  `--process-per-site`, with critical pages excluded from sharing decisions and critical origins isolated through
-  `--isolate-origins`. Chromium's switch is launch-wide, so per-page exclusions cannot be enforced after launch on stock
-  CEF; `Automatic` keeps the existing process-per-site-instance model. A/B: `DEW_RENDERER_SHARING=0|1`,
-  `DEW_ENGINE_NO_RENDERER_SHARING=1`, `DEW_RENDERER_CRITICAL_ORIGINS`.
+- **Renderer sharing** (`RendererSharingPolicy`): renderer sharing is disabled by default in every profile, including
+  `Low memory` and `Balanced`; production keeps Chromium's process-per-site-instance model. Chromium's
+  `--process-per-site` is launch-wide on stock CEF and cannot enforce per-page exclusions for visible, audible,
+  private, agent-active or otherwise critical pages. `RendererSharingPolicy.plan` is only an advisory classification,
+  not an enforcement guarantee. An explicit A/B-only opt-in `DEW_RENDERER_SHARING=1` launches the experimental arm;
+  `DEW_ENGINE_NO_RENDERER_SHARING=1` forces it off, and `DEW_RENDERER_CRITICAL_ORIGINS` can add origin-wide
+  `--isolate-origins` entries for that A/B arm.
 
 P4 remains the engine work: build/switch the patched or hybrid engine, re-evaluate BFCache/GPU/idle-pump/autoplay/
-extension-lease/page-discard patch tuning against these app-level defaults, and measure the stock vs patched profiles on
-the target hardware. Stock CEF still lacks page discard in place, so freeing a page with back/forward history closes its
-browser, as documented above.
+extension-lease/page-discard patch tuning against these app-level defaults, add engine-enforced per-page renderer-sharing
+exclusions if that A/B arm is ever productionized, and measure the stock vs patched profiles on the target hardware.
+Stock CEF still lacks page discard in place, so freeing a page with back/forward history closes its browser, as
+documented above.

@@ -326,6 +326,9 @@ final class AppServices {
       windows?.open.first { $0.panesWouldShow(tab) || $0.currentWorkspace?.tabs.contains(where: { $0 === tab }) == true }?.windowID
     }
     runtime.windowFootprints = { [weak self] in self?.lastWindowFootprints ?? [:] }
+    // Agents driving Dew through `dew` leave AgentPresence marks while a command runs. Local-agent-owned pages are
+    // protected between tool calls by their live thread through `library.isAgentThreadLive`, which TabRuntime's
+    // `isAgentActive` checks alongside this hook; no app-level service dependency is added here.
     runtime.isAgentActiveOnPage = { tab in
       (AgentPresence.shared.marks[tab.id]?.running ?? 0) > 0 || AgentPresence.shared.question(on: tab.id) != nil
     }
@@ -650,9 +653,7 @@ final class AppServices {
     pressureMonitor?.update(budgetBytes: policy.appBudgetBytes, configuration: policy.pressure)
     if windows != nil, !stopped {
       if let threshold = policy.idleWindowSuspensionSeconds {
-        let processThreshold = policy.idleProcessSuspensionSeconds ?? threshold
-        idleSuspensionController.update(configuration: IdleSuspensionConfiguration(windowIdleThreshold: threshold,
-                                                                                  processIdleThreshold: processThreshold))
+        idleSuspensionController.update(configuration: IdleSuspensionConfiguration(windowIdleThreshold: threshold))
         if idleSuspensionTimer == nil { startIdleSuspension() }
       }
       if preferences.enableAutomaticPageSuspension { runtime.runSuspensionPass() }
@@ -874,14 +875,12 @@ final class AppServices {
 
   /// Starts idle window suspension when the active memory profile asks for it; `automatic` keeps the existing behavior
   /// with no extra timer. Event-triggered resume is wired to app/window activation and input; showing a window reloads
-  /// its pages through the existing visibility paths. Process suspension is intentionally limited to explicitly
-  /// registered nonessential processes through `IdleProcessSignaling`; Chromium helpers are never registered.
+  /// its pages through the existing visibility paths. Process suspension (SIGSTOP) is disabled in production: no
+  /// process is registered or signaled, and Chromium helpers stay under Chromium's process model.
   private func startIdleSuspension() {
     let policy = runtime.resourcePolicy
     guard let threshold = policy.idleWindowSuspensionSeconds else { return }
-    let processThreshold = policy.idleProcessSuspensionSeconds ?? threshold
-    idleSuspensionController.update(configuration: IdleSuspensionConfiguration(windowIdleThreshold: threshold,
-                                                                              processIdleThreshold: processThreshold))
+    idleSuspensionController.update(configuration: IdleSuspensionConfiguration(windowIdleThreshold: threshold))
     let now = Date()
     for app in windows.open { idleWindowActivity[app.windowID] = now }
     let center = NotificationCenter.default
@@ -927,12 +926,15 @@ final class AppServices {
       let window = app.window
       let minimized = window?.isMiniaturized == true
       let occluded = !(window?.occlusionState.contains(.visible) ?? false)
-      let visibleAndActive = NSApp.isActive && app.isActiveWindow && !minimized && !occluded
+      // Visible means on screen even when this window isn't the key/active one: a non-key visible window must stay
+      // protected, not be suspended just because another window has focus.
+      let visible = window?.isVisible == true && !minimized && !occluded
+      let key = NSApp.isActive && app.isActiveWindow && !minimized && !occluded
       let tabs = app.currentWorkspace?.tabs ?? []
       let audible = tabs.contains { $0.liveState.isPlayingAudio }
       let playingVideo = tabs.contains { $0.liveState.isPlayingVideo }
       let recording = tabs.contains { $0.liveState.screenShare != nil || $0.liveState.sharedBy != nil }
-      let agent = tabs.contains { runtime.isAgentActiveOnPage?($0) == true }
+      let agent = tabs.contains { runtime.isAgentActive($0) }
       let last: Date
       if let known = idleWindowActivity[app.windowID] {
         last = known
@@ -940,14 +942,18 @@ final class AppServices {
         idleWindowActivity[app.windowID] = now
         last = now
       }
-      return IdleWindowSnapshot(id: app.windowID, lastActivity: last, isVisible: visibleAndActive, isKey: app.isActiveWindow,
+      return IdleWindowSnapshot(id: app.windowID, lastActivity: last, isVisible: visible, isKey: key,
                                 isMinimized: minimized, isOccluded: occluded, isAudible: audible, isPlayingVideo: playingVideo,
                                 isRecording: recording, hasActiveAgent: agent)
     }
     let plan = idleSuspensionController.evaluate(windows: snapshots, processes: [], at: now)
-    for id in plan.windowsToSuspend {
+    // Retry already-suspended windows too: a hidden page may have become due since the transition, or a protection
+    // (media, recording, agent work, budget gate) may have ended. The idle timer is the same 30 s wake it always uses.
+    let windowsToTry = plan.windowsToSuspend.union(idleSuspensionController.suspendedWindows)
+    for id in windowsToTry {
       guard let app = windows.open.first(where: { $0.windowID == id }), let workspace = app.currentWorkspace else { continue }
-      runtime.suspendHiddenPages(in: workspace, now: now, maxIdle: threshold)
+      let complete = runtime.suspendHiddenPages(in: workspace, now: now, maxIdle: threshold)
+      if !complete { idleSuspensionController.noteSuspensionIncomplete(windowID: id) }
     }
     for id in plan.windowsToResume {
       windows.open.first(where: { $0.windowID == id })?.refreshDisplayedTabs(immediately: true)

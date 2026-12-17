@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 /// A window as the idle-suspension policy sees it. Hidden, idle, nonessential windows are suspended after the policy's
@@ -107,9 +106,9 @@ public enum IdleSuspensionEvent: Sendable, Equatable {
 }
 
 /// Pure idle window/process suspension state machine: evaluates snapshots on a clock and handles event-triggered
-/// resume. The app uses the window half to free idle windows' hidden pages through the existing suspension path; the
-/// process half is a conservative allowlisted policy (actual signaling only happens through `IdleProcessSignaling`, and
-/// Chromium's helpers are never registered for suspension).
+/// resume. The app uses only the window half to free idle windows' hidden pages through the existing suspension path;
+/// process suspension is disabled in production (no process is signaled, and Chromium helpers are never registered).
+/// The process half remains a pure allowlist policy for tests and future engine work.
 public struct IdleSuspensionController: Sendable, Equatable {
   public private(set) var configuration: IdleSuspensionConfiguration
   public private(set) var suspendedWindows: Set<UUID> = []
@@ -185,6 +184,13 @@ public struct IdleSuspensionController: Sendable, Equatable {
     return plan
   }
 
+  /// A window's suspension pass had to skip work (budget gate denied a discard, a page was protected, or the pass
+  /// could not free the page): stop treating the window as settled so the next evaluation retries when conditions
+  /// change. Its last activity time is kept, so it is still past the idle threshold on that retry.
+  public mutating func noteSuspensionIncomplete(windowID: UUID) {
+    suspendedWindows.remove(windowID)
+  }
+
   /// Event-triggered resume: input, showing a window, media/recording/agent activity, app activation or a process's
   /// work resumes the matching suspended windows/processes immediately, before the next evaluation.
   public mutating func note(_ event: IdleSuspensionEvent, at now: Date = Date()) -> IdleSuspensionPlan {
@@ -212,40 +218,4 @@ public struct IdleSuspensionController: Sendable, Equatable {
     return plan
   }
 
-}
-
-/// The signaling boundary for process suspension: production sends SIGSTOP/SIGCONT to an explicitly registered,
-/// nonessential process; tests inject a fake and never signal a real process.
-public protocol IdleProcessSignaling: AnyObject {
-  @discardableResult func suspend(pid: Int32, startTime: UInt64) -> Bool
-  @discardableResult func resume(pid: Int32, startTime: UInt64) -> Bool
-}
-
-/// Sends SIGSTOP/SIGCONT to a process, guarding against signaling PID 1, the current process or a process whose start
-/// time no longer matches (a reused pid). Only call with pids the controller allowlist approved.
-public final class SystemProcessSuspender: IdleProcessSignaling {
-  public init() {}
-
-  @discardableResult
-  public func suspend(pid: Int32, startTime: UInt64) -> Bool {
-    guard safe(pid: pid, startTime: startTime) else { return false }
-    return kill(pid, SIGSTOP) == 0
-  }
-
-  @discardableResult
-  public func resume(pid: Int32, startTime: UInt64) -> Bool {
-    guard safe(pid: pid, startTime: startTime) else { return false }
-    return kill(pid, SIGCONT) == 0
-  }
-
-  private func safe(pid: Int32, startTime: UInt64) -> Bool {
-    guard pid > 1, pid != getpid() else { return false }
-    guard startTime != 0 else { return false }
-    var info = rusage_info_v4()
-    let rc = withUnsafeMutablePointer(to: &info) { ptr in
-      ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
-    }
-    guard rc == 0 else { return false }
-    return info.ri_proc_start_abstime == startTime
-  }
 }

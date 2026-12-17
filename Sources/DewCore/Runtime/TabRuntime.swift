@@ -2135,17 +2135,26 @@ public final class TabRuntime {
 
   /// Frees hidden pages of one idle window's workspace after `maxIdle`, used by the idle-window suspension policy. The
   /// same protections apply as automatic suspension; showing the window reloads the pages through the existing paths.
-  public func suspendHiddenPages(in workspace: Workspace, now: Date = Date(), maxIdle: TimeInterval) {
-    guard preferences.enableAutomaticPageSuspension, maxIdle >= 0 else { return }
+  /// Returns false when any due page was skipped (budget gate, protection, suspension preference off, or the engine
+  /// refused the discard), so the caller can retry when conditions change.
+  @discardableResult
+  public func suspendHiddenPages(in workspace: Workspace, now: Date = Date(), maxIdle: TimeInterval) -> Bool {
+    guard preferences.enableAutomaticPageSuspension, maxIdle >= 0 else { return false }
     let ids = Set(workspace.tabs.map(\.id))
     let candidates = suspensionCandidates.filter { ids.contains($0.id) }
     // Keep every candidate "recent" so only the age test (the idle threshold) frees pages, not the recency rule.
     let keepAll = max(1, candidates.count)
+    var skipped = false
     for id in SuspensionPolicy.tabsToSuspend(candidates, now: now, maxIdle: maxIdle, keepRecent: keepAll) {
-      guard let tab = findTab(id), stillMayFree(tab, now: now),
-            budgetAllows(tab, reason: .idleWindow, footprint: lastFootprint?.bytes) else { continue }
-      free(tab, orClose: !tab.liveState.canGoBack && !tab.liveState.canGoForward)
+      guard let tab = findTab(id) else { continue }
+      guard stillMayFree(tab, now: now),
+            budgetAllows(tab, reason: .idleWindow, footprint: lastFootprint?.bytes) else {
+        skipped = true
+        continue
+      }
+      if !free(tab, orClose: !tab.liveState.canGoBack && !tab.liveState.canGoForward) { skipped = true }
     }
+    return !skipped
   }
 
   /// When the next hidden page's "Unload after" wait ends, for the suspension timer to run the pass then
@@ -2273,13 +2282,14 @@ public final class TabRuntime {
                                isAgentActive: isAgentActive(tab))
   }
 
-  /// Whether an agent is using `tab` now: an explicit hook (the app's `AgentPresence` marks), else a live thread in the
-  /// Agents hub that owns the page.
-  private func isAgentActive(_ tab: BrowserTab) -> Bool {
-    if let hook = isAgentActiveOnPage { return hook(tab) }
+  /// Whether an agent is using `tab` now: an explicit hook (the app's `AgentPresence` marks), or a live thread in the
+  /// Agents hub that owns the page. The library's live-thread hook includes observers registered by local agents, so
+  /// their pages stay protected between tool calls without the runtime depending on the app layer.
+  public func isAgentActive(_ tab: BrowserTab) -> Bool {
+    if isAgentActiveOnPage?(tab) == true { return true }
     guard tab.workspace?.isAgents == true else { return false }
     if let thread = library.agentThread(owning: tab) ?? library.agentThread(tab: tab.id) {
-      return library.agentThreadIsLive?(thread.id) == true
+      return library.isAgentThreadLive(thread.id)
     }
     return false
   }
@@ -2565,6 +2575,9 @@ public final class TabRuntime {
   /// their grace period, then every grace period while a page is kept for what it's doing (capturing, in a mini-window,
   /// typed into…), so it's freed soon after that ends.
   private var closedWorkspaces: [UUID: ClosedWorkspace] = [:]
+  /// Closed workspaces whose pages were denied by the budget gate: they are not on the periodic timer (which would wake
+  /// forever while the app stays under budget). They are retried only when the footprint or gate/policy changes.
+  private var closedWorkspacesWaitingForBudget: [UUID: Int] = [:]
   private struct ClosedWorkspace {
     /// On `closedWindowNow`'s clock.
     var due: Duration
@@ -2596,6 +2609,7 @@ public final class TabRuntime {
   public func releasePagesOfClosedWindow(showing workspace: Workspace) {
     guard !isShown(workspace) else { return }
     closedWorkspaceGeneration += 1
+    closedWorkspacesWaitingForBudget[workspace.id] = nil
     closedWorkspaces[workspace.id] = ClosedWorkspace(due: closedWindowNow() + closedWindowGracePeriod, generation: closedWorkspaceGeneration)
     observeShownWorkspaces()
     scheduleClosedWorkspaceTimer()
@@ -2603,6 +2617,8 @@ public final class TabRuntime {
 
   /// The workspaces still waiting to be freed (tests, diagnostics).
   public var closedWorkspaceIDs: Set<UUID> { Set(closedWorkspaces.keys) }
+  /// Closed workspaces deferred because the explicit budget gate denied their release; no timer wakes for them.
+  public var budgetDeferredClosedWorkspaceIDs: Set<UUID> { Set(closedWorkspacesWaitingForBudget.keys) }
 
   /// Shown in a window: the library's current workspace (the active window's, or the last one's while only mini-windows
   /// are open) or another window's.
@@ -2632,10 +2648,48 @@ public final class TabRuntime {
       guard let workspace = library.workspaces.first(where: { $0.id == id }) else { closedWorkspaces[id] = nil; continue }
       if isShown(workspace) { closedWorkspaces[id] = nil }
     }
+    for id in closedWorkspacesWaitingForBudget.keys {
+      guard let workspace = library.workspaces.first(where: { $0.id == id }) else {
+        closedWorkspacesWaitingForBudget[id] = nil
+        continue
+      }
+      if isShown(workspace) { closedWorkspacesWaitingForBudget[id] = nil }
+    }
     if closedWorkspaces.isEmpty {
       closedWorkspaceTimer?.cancel()
       closedWorkspaceTimer = nil
     }
+  }
+
+  /// Retries closed-window budget deferrals when conditions change (a new app/window footprint or a policy/gate
+  /// update). A workspace is re-queued only once at least one of its pages would now pass the gate; if the gate still
+  /// denies it, it stays deferred with no timer wakeups.
+  public func retryBudgetDeferredClosedWorkspaces() {
+    guard !closedWorkspacesWaitingForBudget.isEmpty else { return }
+    var retried = false
+    for (id, generation) in Array(closedWorkspacesWaitingForBudget) {
+      guard let workspace = library.workspaces.first(where: { $0.id == id }) else {
+        closedWorkspacesWaitingForBudget[id] = nil
+        continue
+      }
+      if isShown(workspace) {
+        closedWorkspacesWaitingForBudget[id] = nil
+        continue
+      }
+      let nowAllows = workspace.tabs.contains { tab in
+        guard browsers[tab.id] != nil, !tab.liveState.isDiscarded, tab.workspace === workspace,
+              !tab.liveState.pendingDeletion,
+              SuspensionPolicy.closedWindowKeepReason(candidate(for: tab)) == nil else { return false }
+        return budgetAllows(tab, reason: .closedWindow, footprint: lastFootprint?.bytes)
+      }
+      guard nowAllows else { continue }
+      closedWorkspacesWaitingForBudget[id] = nil
+      if closedWorkspaces[id] == nil {
+        closedWorkspaces[id] = ClosedWorkspace(due: closedWindowNow(), generation: generation)
+        retried = true
+      }
+    }
+    if retried { scheduleClosedWorkspaceTimer() }
   }
 
   /// Wakes when the next workspace is due, at once for one that became due while a pass was running.
@@ -2669,6 +2723,7 @@ public final class TabRuntime {
     for (id, generation) in due {
       guard let workspace = library.workspaces.first(where: { $0.id == id }) else { closedWorkspaces[id] = nil; continue }
       var kept = false
+      var budgetDenied = false
       for tab in workspace.tabs where browsers[tab.id] != nil && !tab.liveState.isDiscarded {
         // Anything may have changed while the previous page closed: the workspace back in a window (and maybe closed
         // again: a new grace period), the page shown, deleted (waiting for Undo).
@@ -2681,7 +2736,7 @@ public final class TabRuntime {
           continue
         }
         guard budgetAllows(tab, reason: .closedWindow, footprint: lastFootprint?.bytes) else {
-          kept = true
+          budgetDenied = true
           continue
         }
         free(tab, orClose: true)
@@ -2689,9 +2744,17 @@ public final class TabRuntime {
         closedWindowFreedCount += 1
         try? await closedWindowSleep(closedWindowReleaseSpacing)
       }
-      // Done once nothing is kept; a page kept for now is looked at again a grace period later.
+      // Done once nothing is kept; a page kept for a live reason is looked at again a grace period later. A page the
+      // budget gate denied waits for a footprint/gate change instead of waking on every grace period.
       if closedWorkspaces[id]?.generation == generation {
-        closedWorkspaces[id] = kept ? ClosedWorkspace(due: closedWindowNow() + closedWindowGracePeriod, generation: generation) : nil
+        if kept {
+          closedWorkspaces[id] = ClosedWorkspace(due: closedWindowNow() + closedWindowGracePeriod, generation: generation)
+        } else if budgetDenied {
+          closedWorkspaces[id] = nil
+          closedWorkspacesWaitingForBudget[id] = generation
+        } else {
+          closedWorkspaces[id] = nil
+        }
       }
     }
     lastClosedWindowRelease = pass
@@ -2705,10 +2768,14 @@ public final class TabRuntime {
 
   /// The resource policy for this Mac and the person's memory profile. Set by `AppServices`; its automatic default
   /// preserves the existing pressure and suspension behavior for tests and callers that don't set one.
-  public var resourcePolicy = ResourceProfileCenter.policy(forMemory: ProcessInfo.processInfo.physicalMemory)
+  public var resourcePolicy = ResourceProfileCenter.policy(forMemory: ProcessInfo.processInfo.physicalMemory) {
+    didSet { if oldValue != resourcePolicy { retryBudgetDeferredClosedWorkspaces() } }
+  }
   /// Per-window/app budget gate for the automatic discard paths. Nil (or a gate with gating off) keeps the existing
   /// behavior; `AppServices` sets a gated one for explicit memory-saving profiles.
-  public var budgetGate: MemoryBudgetGate?
+  public var budgetGate: MemoryBudgetGate? {
+    didSet { if oldValue != budgetGate { retryBudgetDeferredClosedWorkspaces() } }
+  }
   /// Optional window-level facts for the budget gate: which window a page belongs to, how many windows are open, and
   /// each window's current footprint.
   public var windowIDForTab: (@MainActor (BrowserTab) -> UUID?)?
@@ -2804,6 +2871,7 @@ public final class TabRuntime {
   public func noteAppFootprint(_ footprintBytes: UInt64, budget: UInt64? = nil) {
     let resolved = budget ?? (resourcePolicy.profile == .automatic ? PressureRelief.budgetBytes : resourcePolicy.appBudgetBytes)
     lastFootprint = (footprintBytes, resolved)
+    retryBudgetDeferredClosedWorkspaces()
   }
 
   /// The hidden pages a pass may free now, with what their own renderers hold (`census`).

@@ -100,9 +100,9 @@ final class ResourceProfileCenterTests: XCTestCase {
     XCTAssertEqual(low.firstCheckDelay, 25)
     XCTAssertTrue(low.perWindowBudgetGating)
     XCTAssertEqual(low.idleWindowSuspensionSeconds, 300)
-    XCTAssertEqual(low.idleProcessSuspensionSeconds, 300)
+    XCTAssertNil(low.idleProcessSuspensionSeconds, "process suspension stays disabled in production")
     XCTAssertEqual(low.nonessentialStartupDelay, 1)
-    XCTAssertTrue(low.rendererSharingEnabled)
+    XCTAssertFalse(low.rendererSharingEnabled, "profiles never enable launch-wide renderer sharing")
     XCTAssertGreaterThan(low.pressure.deadbandBytes, 0)
 
     let balanced = ResourceProfileCenter.policy(forMemory: 64 * gb, profile: .balanced, environment: [:])
@@ -112,7 +112,8 @@ final class ResourceProfileCenterTests: XCTestCase {
     XCTAssertEqual(balanced.keepRecent, 8)
     XCTAssertEqual(balanced.idleWindowSuspensionSeconds, 900)
     XCTAssertEqual(balanced.nonessentialStartupDelay, 0.25)
-    XCTAssertTrue(balanced.rendererSharingEnabled)
+    XCTAssertFalse(balanced.rendererSharingEnabled)
+    XCTAssertNil(balanced.idleProcessSuspensionSeconds)
 
     let unrestricted = ResourceProfileCenter.policy(forMemory: 64 * gb, profile: .unrestricted, environment: [:])
     XCTAssertEqual(unrestricted.tier, .roomy)
@@ -120,6 +121,7 @@ final class ResourceProfileCenterTests: XCTestCase {
     XCTAssertEqual(unrestricted.unloadDelay, .twelveHours)
     XCTAssertFalse(unrestricted.perWindowBudgetGating)
     XCTAssertNil(unrestricted.idleWindowSuspensionSeconds)
+    XCTAssertNil(unrestricted.idleProcessSuspensionSeconds)
     XCTAssertFalse(unrestricted.rendererSharingEnabled)
 
     // A small Mac is already low-memory in automatic; explicit profiles never raise its budget above its third.
@@ -132,7 +134,7 @@ final class ResourceProfileCenterTests: XCTestCase {
     let env = ["DEW_MEMORY_PROFILE": "low-memory", "DEW_MEMORY_HYSTERESIS_MIB": "256",
                "DEW_MEMORY_SAMPLE_SECONDS": "12", "DEW_STARTUP_DEFER_MS": "750",
                "DEW_FIRST_PAGE_WAIT_MS": "800", "DEW_IDLE_SUSPENSION_SECONDS": "42",
-               "DEW_RENDERER_SHARING": "false"]
+               "DEW_IDLE_PROCESS_SUSPENSION_SECONDS": "30", "DEW_RENDERER_SHARING": "false"]
     let policy = ResourceProfileCenter.policy(forMemory: 32 * gb, profile: .automatic, environment: env)
     XCTAssertEqual(policy.profile, .lowMemory)
     XCTAssertEqual(policy.pressure.deadbandBytes, 256 << 20)
@@ -140,10 +142,28 @@ final class ResourceProfileCenterTests: XCTestCase {
     XCTAssertEqual(policy.nonessentialStartupDelay, 0.75)
     XCTAssertEqual(policy.firstPageWaitLimit, 0.8)
     XCTAssertEqual(policy.idleWindowSuspensionSeconds, 42)
+    XCTAssertNil(policy.idleProcessSuspensionSeconds, "the process-suspension hook is ignored while signaling is disabled")
     XCTAssertFalse(policy.rendererSharingEnabled, "explicit false wins over the profile")
     let off = ResourceProfileCenter.policy(forMemory: 32 * gb, profile: .lowMemory,
                                            environment: ["DEW_IDLE_SUSPENSION_SECONDS": "0", "DEW_ENGINE_NO_RENDERER_SHARING": "1"])
     XCTAssertNil(off.idleWindowSuspensionSeconds)
+    XCTAssertFalse(off.rendererSharingEnabled)
+  }
+
+  func testRendererSharingIsExplicitAOverridableOnly() {
+    let gb: UInt64 = 1 << 30
+    for profile in MemoryProfile.allCases {
+      let policy = ResourceProfileCenter.policy(forMemory: 64 * gb, profile: profile, environment: [:])
+      XCTAssertFalse(policy.rendererSharingEnabled, "off by default for \(profile.rawValue)")
+    }
+    let on = ResourceProfileCenter.policy(forMemory: 64 * gb, profile: .lowMemory,
+                                          environment: ["DEW_RENDERER_SHARING": "1"])
+    XCTAssertTrue(on.rendererSharingEnabled, "explicit A/B opt-in enables the experimental arm")
+    let blocked = ResourceProfileCenter.policy(forMemory: 64 * gb, profile: .lowMemory,
+                                               environment: ["DEW_RENDERER_SHARING": "1", "DEW_ENGINE_NO_RENDERER_SHARING": "1"])
+    XCTAssertFalse(blocked.rendererSharingEnabled, "the kill switch wins")
+    let off = ResourceProfileCenter.policy(forMemory: 64 * gb, profile: .lowMemory,
+                                           environment: ["DEW_RENDERER_SHARING": "0"])
     XCTAssertFalse(off.rendererSharingEnabled)
   }
 
@@ -188,6 +208,18 @@ final class MemoryBudgetGateTests: XCTestCase {
     XCTAssertTrue(gate.allows(.pressureCritical, appFootprintBytes: 1, windowID: windowB, windowFootprintBytes: 1, windowCount: 2))
   }
 
+  func testSystemWarningAndCriticalBypassExplicitBudgets() {
+    let window = UUID()
+    let gate = MemoryBudgetGate(appBudgetBytes: 1 << 30, perWindowGatingEnabled: true, windowBudgetBytes: 1 << 30)
+    // Far under both budgets: macOS warning and critical still pass through.
+    XCTAssertTrue(gate.allows(.pressureWarning, appFootprintBytes: 1_000, windowID: window,
+                              windowFootprintBytes: 1_000, windowCount: 2))
+    XCTAssertTrue(gate.allows(.pressureCritical, appFootprintBytes: 1_000, windowID: window,
+                              windowFootprintBytes: 1_000, windowCount: 2))
+    XCTAssertFalse(gate.allows(.pressureBudget, appFootprintBytes: 1_000, windowID: window,
+                               windowFootprintBytes: 1_000, windowCount: 2))
+  }
+
   func testProtectedPagesStayUnderEveryDiscardPath() {
     let now = Date(timeIntervalSince1970: 10_000)
     let old = now.addingTimeInterval(-20 * 3_600)
@@ -225,9 +257,10 @@ final class IdleSuspensionTests: XCTestCase {
   func testIdleWindowsSuspendAndProtectedWindowsStay() {
     var controller = IdleSuspensionController(configuration: IdleSuspensionConfiguration(windowIdleThreshold: 300))
     let t0 = Date(timeIntervalSince1970: 1_000)
-    let idleID = UUID(), audibleID = UUID(), videoID = UUID(), recordingID = UUID(), agentID = UUID(), essentialID = UUID()
+    let idleID = UUID(), visibleNonKeyID = UUID(), audibleID = UUID(), videoID = UUID(), recordingID = UUID(), agentID = UUID(), essentialID = UUID()
     let windows = [
       IdleWindowSnapshot(id: idleID, lastActivity: t0),
+      IdleWindowSnapshot(id: visibleNonKeyID, lastActivity: t0, isVisible: true, isKey: false),
       IdleWindowSnapshot(id: audibleID, lastActivity: t0, isAudible: true),
       IdleWindowSnapshot(id: videoID, lastActivity: t0, isPlayingVideo: true),
       IdleWindowSnapshot(id: recordingID, lastActivity: t0, isRecording: true),
@@ -236,8 +269,9 @@ final class IdleSuspensionTests: XCTestCase {
     ]
     XCTAssertTrue(controller.evaluate(windows: windows, at: t0 + 299).isEmpty)
     let plan = controller.evaluate(windows: windows, at: t0 + 300)
-    XCTAssertEqual(plan.windowsToSuspend, [idleID])
+    XCTAssertEqual(plan.windowsToSuspend, [idleID], "only the truly idle window suspends; visible non-key stays")
     XCTAssertTrue(plan.windowsToResume.isEmpty)
+    XCTAssertTrue(IdleWindowSnapshot(id: UUID(), lastActivity: t0, isVisible: true, isKey: false).isProtected)
     // Activity resumes immediately, and the next evaluation suspends it again only after another threshold.
     let resumed = controller.note(.activity(windowID: idleID), at: t0 + 301)
     XCTAssertEqual(resumed.windowsToResume, [idleID])
@@ -269,12 +303,18 @@ final class IdleSuspensionTests: XCTestCase {
     XCTAssertTrue(controller.suspendedProcesses.isEmpty)
   }
 
-  func testSystemSuspenderRefusesSelfAndPIDOne() {
-    let suspender = SystemProcessSuspender()
-    XCTAssertFalse(suspender.suspend(pid: getpid(), startTime: 1), "never signals Dew itself")
-    XCTAssertFalse(suspender.resume(pid: getpid(), startTime: 1))
-    XCTAssertFalse(suspender.suspend(pid: 1, startTime: 1), "never signals launchd")
-    XCTAssertFalse(suspender.resume(pid: 1, startTime: 1))
+  func testIncompleteWindowSuspensionRetriesOnNextEvaluation() {
+    var controller = IdleSuspensionController(configuration: IdleSuspensionConfiguration(windowIdleThreshold: 300))
+    let t0 = Date(timeIntervalSince1970: 1_500)
+    let id = UUID()
+    let windows = [IdleWindowSnapshot(id: id, lastActivity: t0)]
+    let first = controller.evaluate(windows: windows, at: t0 + 300)
+    XCTAssertEqual(first.windowsToSuspend, [id])
+    XCTAssertTrue(controller.suspendedWindows.contains(id))
+    controller.noteSuspensionIncomplete(windowID: id)
+    XCTAssertFalse(controller.suspendedWindows.contains(id), "skipped work is not marked settled")
+    let retry = controller.evaluate(windows: windows, at: t0 + 330)
+    XCTAssertEqual(retry.windowsToSuspend, [id], "next evaluation retries when conditions change")
   }
 
   func testAllowlistPIDsAndRolesAreNeverSuspended() {
@@ -418,7 +458,7 @@ final class ResourceDiscardIntegrationTests: XCTestCase {
                   + renderers.map { .init(pid: $0, type: "renderer", footprintBytes: 100 << 20) })
   }
 
-  func testBudgetGateBlocksWarningWhenAppAndWindowAreUnderBudgetThenAllowsWhenOver() async {
+  func testSystemWarningAndCriticalBypassExplicitAppBudgets() async {
     let tabs = openTabs(["https://a.test/", "https://b.test/"])
     for (index, tab) in tabs.enumerated() { (runtime.browser(for: tab) as! MockBrowserHandle).simulatedRendererPIDs = [Int32(index + 1)] }
     runtime.setVisibleTabs([])
@@ -429,16 +469,109 @@ final class ResourceDiscardIntegrationTests: XCTestCase {
     runtime.budgetGate = MemoryBudgetGate(appBudgetBytes: 1 << 30, perWindowGatingEnabled: true, windowBudgetBytes: 1 << 30)
     runtime.resourcePolicy = ResourceProfileCenter.policy(forMemory: 16 << 30, profile: .lowMemory, environment: [:])
 
-    // A macOS warning asks for 512 MB even under budget: the gate keeps both pages when the app and window are under.
+    // A macOS warning asks for 512 MB even under the explicit app and window budgets: it frees hidden pages anyway.
     let under = ProcessCensus(processes: [.init(pid: 1, type: "", footprintBytes: 500),
                                           .init(pid: 2, type: "renderer", footprintBytes: 100 << 20)])
-    let blocked = await runtime.relieveMemoryPressure(.warning, census: under, budget: 6_000)
-    XCTAssertTrue(blocked.freed.isEmpty)
-    XCTAssertNotNil(runtime.browser(for: tabs[0]))
+    let warning = await runtime.relieveMemoryPressure(.warning, census: under, budget: 6_000)
+    XCTAssertFalse(warning.freed.isEmpty, "system warnings bypass explicit app budgets")
+    XCTAssertNil(runtime.browser(for: tabs[0]))
 
-    // Critical passes always through the gate.
-    let critical = await runtime.relieveMemoryPressure(.critical, census: under, budget: 6_000)
-    XCTAssertFalse(critical.freed.isEmpty)
+    // Critical also passes through explicit budgets.
+    let criticalTab = openTabs(["https://c.test/"])[0]
+    (runtime.browser(for: criticalTab) as! MockBrowserHandle).simulatedRendererPIDs = [3]
+    let critical = await runtime.relieveMemoryPressure(.critical, census: census([3]), budget: 6_000)
+    XCTAssertEqual(critical.freed, [criticalTab.id])
+    XCTAssertNil(runtime.browser(for: criticalTab))
+  }
+
+  func testSkippedAutomaticAndIdleSuspensionRetryWhenBudgetChanges() {
+    let old = Date().addingTimeInterval(-2 * 3_600)
+    let tab = openTabs(["https://old.test/"])[0]
+    tab.lastAccessed = old
+    runtime.setVisibleTabs([])
+    runtime.budgetGate = MemoryBudgetGate(appBudgetBytes: 1 << 30, perWindowGatingEnabled: true, windowBudgetBytes: 1 << 30)
+    runtime.resourcePolicy = ResourceProfileCenter.policy(forMemory: 16 << 30, profile: .lowMemory, environment: [:])
+    runtime.noteAppFootprint(100, budget: 1 << 30)
+
+    runtime.runSuspensionPass(now: Date().addingTimeInterval(60))
+    XCTAssertNotNil(runtime.browser(for: tab), "budget gate skips automatic suspension while under budget")
+    XCTAssertFalse(runtime.suspendHiddenPages(in: ws, now: Date().addingTimeInterval(60), maxIdle: 300),
+                   "idle-window pass reports the skipped work")
+
+    runtime.noteAppFootprint(2 << 30, budget: 1 << 30)
+    runtime.runSuspensionPass(now: Date().addingTimeInterval(60))
+    XCTAssertNil(runtime.browser(for: tab), "automatic suspension retries once the app is over budget")
+  }
+
+  func testIdleWindowSuspensionRetriesAfterBudgetDenial() {
+    let old = Date().addingTimeInterval(-2 * 3_600)
+    let tab = openTabs(["https://old.test/"])[0]
+    tab.lastAccessed = old
+    runtime.setVisibleTabs([])
+    runtime.budgetGate = MemoryBudgetGate(appBudgetBytes: 1 << 30, perWindowGatingEnabled: true, windowBudgetBytes: 1 << 30)
+    runtime.noteAppFootprint(100, budget: 1 << 30)
+    XCTAssertFalse(runtime.suspendHiddenPages(in: ws, now: Date().addingTimeInterval(60), maxIdle: 300))
+    XCTAssertNotNil(runtime.browser(for: tab))
+    runtime.noteAppFootprint(2 << 30, budget: 1 << 30)
+    XCTAssertTrue(runtime.suspendHiddenPages(in: ws, now: Date().addingTimeInterval(60), maxIdle: 300))
+    XCTAssertNil(runtime.browser(for: tab))
+  }
+
+  func testLiveLocalAgentThreadProtectsPagesBetweenToolCalls() async {
+    let thread = AgentThread(kind: .local, agentName: "pi", title: "Local", sourceWorkspaceID: ws.id,
+                             sourceProfileID: BrowserProfile.personalID, surface: .hub)
+    XCTAssertNotNil(actions.openAgentThread(thread))
+    let tab = actions.openInAgentThread(URL(string: "https://local-agent.test/")!, thread: thread.id)!
+    runtime.ensureBrowser(for: tab)
+    tab.lastAccessed = Date().addingTimeInterval(-13 * 3_600)
+    runtime.setVisibleTabs([])
+    // AgentPresence marks exist only during a tool call: between calls the hook is false.
+    runtime.isAgentActiveOnPage = { _ in false }
+    library.agentThreadIsLiveObservers["test-local-agent"] = { $0 == thread.id }
+
+    XCTAssertTrue(runtime.suspensionCandidates.first { $0.id == tab.id }?.isAgentActive == true,
+                  "a live local-agent thread owns its page between tool calls")
+    runtime.runSuspensionPass(now: Date().addingTimeInterval(20 * 3_600))
+    XCTAssertNotNil(runtime.browser(for: tab), "suspension keeps it")
+    (runtime.browser(for: tab) as! MockBrowserHandle).simulatedRendererPIDs = [1]
+    let pressure = await runtime.relieveMemoryPressure(.critical, census: census([1]))
+    XCTAssertFalse(pressure.freed.contains(tab.id), "pressure keeps it")
+
+    library.agentThreadIsLiveObservers["test-local-agent"] = nil
+    runtime.runSuspensionPass(now: Date().addingTimeInterval(20 * 3_600))
+    XCTAssertNil(runtime.browser(for: tab), "when the local thread goes idle the page may be freed")
+  }
+
+  func testClosedWindowBudgetDenialDefersWithoutRepeatedWaking() async {
+    let closed = Workspace(title: "Closed")
+    library.addToWorkspaces(closed)
+    let tab = actions.createTab(in: closed, url: URL(string: "https://closed.test/")!, switchToTab: false)!
+    runtime.ensureBrowser(for: tab)
+    runtime.setVisibleTabs([])
+    runtime.closedWindowGracePeriod = .milliseconds(100)
+    let time = VirtualTime()
+    defer { time.finish() }
+    runtime.closedWindowNow = { time.now }
+    runtime.closedWindowSleep = { duration in
+      await time.sleep(duration)
+      if time.isFinished { throw CancellationError() }
+    }
+    runtime.budgetGate = MemoryBudgetGate(appBudgetBytes: 1_000, perWindowGatingEnabled: true)
+    runtime.noteAppFootprint(100, budget: 1_000)
+
+    runtime.releasePagesOfClosedWindow(showing: closed)
+    await time.advance(by: .milliseconds(400))
+    XCTAssertNotNil(runtime.browser(for: tab), "budget gate keeps the page")
+    XCTAssertEqual(runtime.closedWindowFreedCount, 0)
+    XCTAssertTrue(runtime.closedWorkspaceIDs.isEmpty, "denied work is not rescheduled every grace period")
+    XCTAssertEqual(runtime.budgetDeferredClosedWorkspaceIDs, [closed.id])
+
+    // Conditions change: the app is now over its budget, so the deferred workspace retries.
+    runtime.noteAppFootprint(2_000, budget: 1_000)
+    await time.advance(by: .milliseconds(1))
+    XCTAssertNil(runtime.browser(for: tab))
+    XCTAssertTrue(runtime.budgetDeferredClosedWorkspaceIDs.isEmpty)
+    XCTAssertTrue(runtime.closedWorkspaceIDs.isEmpty)
   }
 
   func testPlayingRecordingAndAgentActivePagesSurvivePressureAndSuspension() async {
