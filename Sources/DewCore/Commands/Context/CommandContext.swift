@@ -315,6 +315,8 @@ public protocol CommandContext: AnyObject {
   /// Where General › "Nightly updates" is kept (`NightlyUpdates`), nil in a copy without a beta feed, where the switch
   /// doesn't exist (default below: the Mac's settings when this build carries one).
   var nightlyUpdatesDefaults: UserDefaults? { get }
+  /// Local-agent settings on this Mac; tests inject an isolated store.
+  var localAgentDefaults: UserDefaults? { get }
   var developerMode: Bool { get }
   var activePageRunsWithoutDew: Bool { get }
   var activePageIsChromium: Bool { get }

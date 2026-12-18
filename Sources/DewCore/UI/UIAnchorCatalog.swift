@@ -151,6 +151,13 @@ extension UIAnchors {
     "unload-unused-pages": SettingPlace("Unload unused pages", .advanced),
     "unload-after": SettingPlace("Unload after", .advanced, shownWhen: "with Unload unused pages on"),
     "memory-profile": SettingPlace("Memory profile", .advanced),
+    "local-agents": SettingPlace("Local agents", .advanced),
+    "local-agents-default": SettingPlace("Default local agent", .advanced, shownWhen: "with Local agents on"),
+    "local-agents-thinking": SettingPlace("Default thinking level", .advanced, shownWhen: "with Local agents on"),
+    "local-agents-folder": SettingPlace("Working folder", .advanced, shownWhen: "with Local agents on"),
+    "local-agents-file-access": SettingPlace("File access", .advanced, shownWhen: "with Local agents on"),
+    "local-agents-ask-tools": SettingPlace("Ask before local agent tools", .advanced, shownWhen: "with Local agents on"),
+    "local-agents-pi-config": SettingPlace("Keep pi extensions and skills", .advanced, shownWhen: "with Local agents on"),
     "ask-before-keep-loaded": SettingPlace("Ask before using Keep loaded", .advanced),
     "fade-unloaded-icons": SettingPlace("Fade icons of unloaded pages", .advanced),
     "high-refresh-rate": SettingPlace("High refresh rate (120 FPS)", .advanced),
@@ -214,6 +221,8 @@ extension UIAnchors {
     "site-search-built-in": "Settings › General › Site Search, under Built in",
     // No control anywhere (`DewSettings.noControlKeys`): asked of Dew Agent.
     "favorite-rows": "Not in Settings: Dew Agent changes it when asked",
+    "local-agents-pi-model": "Not in Settings: the command line changes it",
+    "local-agents-dsh-model": "Not in Settings: the command line changes it",
   ]
 
   /// Controls in a sheet over Settings, and the row on the page whose button opens that sheet (Auto mode's Configure).

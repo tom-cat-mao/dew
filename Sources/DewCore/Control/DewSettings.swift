@@ -122,6 +122,10 @@ public enum DewSettings {
     ("always", .always), ("without-rule", .withoutRule), ("never", .never),
   ]
 
+  static func localAgentPreferences(_ env: CommandEnvironment) -> LocalAgentPreferences {
+    LocalAgentPreferences(defaults: env.context.localAgentDefaults ?? .standard)
+  }
+
   public static let all: [DewSetting] = [
     // General
     // Without it, "dark mode" finds only Change color scheme, a command the person runs, so Dew Agent tells them to run it
@@ -256,6 +260,44 @@ public enum DewSettings {
     .bool("unload-unused-pages", section: "Advanced", title: "Unload unused pages", .enableAutomaticPageSuspension),
     unloadAfter,
     memoryProfile,
+    DewSetting("local-agents", section: "Advanced", title: "Local agents", kind: .bool,
+               keywords: "pi dsh local agent chat",
+               get: { String(localAgentPreferences($0).isEnabled) },
+               set: { env, value in localAgentPreferences(env).isEnabled = value == "true" }),
+    DewSetting("local-agents-default", section: "Advanced", title: "Default local agent",
+               kind: .choice(InAppAgentKind.allCases.map(\.rawValue)), keywords: "pi dsh",
+               get: { localAgentPreferences($0).defaultAgent.rawValue },
+               set: { env, value in
+                 localAgentPreferences(env).defaultAgent = InAppAgentKind(rawValue: value) ?? .pi
+               }),
+    DewSetting("local-agents-thinking", section: "Advanced", title: "Default thinking level",
+               kind: .choice(["default", "off", "low", "medium", "high"]), keywords: "reasoning effort thinking",
+               get: { localAgentPreferences($0).thinking ?? "default" },
+               set: { env, value in localAgentPreferences(env).thinking = value == "default" ? nil : value }),
+    DewSetting("local-agents-folder", section: "Advanced", title: "Working folder", kind: .text,
+               keywords: "directory cwd workspace",
+               get: { localAgentPreferences($0).workingFolderPath ?? "" },
+               set: { env, value in localAgentPreferences(env).workingFolderPath = value.isEmpty ? nil : value }),
+    DewSetting("local-agents-file-access", section: "Advanced", title: "File access",
+               kind: .choice(LocalAgentPermissionTier.allCases.map(\.rawValue)), keywords: "sandbox permission tier",
+               get: { localAgentPreferences($0).fileAccess.rawValue },
+               set: { env, value in
+                 localAgentPreferences(env).fileAccess = LocalAgentPermissionTier(rawValue: value) ?? .workspaceWrite
+               }),
+    DewSetting("local-agents-ask-tools", section: "Advanced", title: "Ask before local agent tools", kind: .bool,
+               keywords: "approval confirm tool",
+               get: { String(localAgentPreferences($0).askBeforeTools) },
+               set: { env, value in localAgentPreferences(env).askBeforeTools = value == "true" }),
+    DewSetting("local-agents-pi-config", section: "Advanced", title: "Keep pi extensions and skills", kind: .bool,
+               keywords: "pi extensions skills clean user",
+               get: { String(localAgentPreferences($0).piConfigMode == .user) },
+               set: { env, value in localAgentPreferences(env).piConfigMode = value == "true" ? .user : .clean }),
+    DewSetting("local-agents-pi-model", section: "Advanced", title: "Default pi model", kind: .text,
+               get: { localAgentPreferences($0).model(for: .pi) ?? "" },
+               set: { env, value in localAgentPreferences(env).setModel(value.isEmpty ? nil : value, for: .pi) }),
+    DewSetting("local-agents-dsh-model", section: "Advanced", title: "Default dsh model", kind: .text,
+               get: { localAgentPreferences($0).model(for: .dsh) ?? "" },
+               set: { env, value in localAgentPreferences(env).setModel(value.isEmpty ? nil : value, for: .dsh) }),
     askBeforeKeepLoaded,
     .bool("fade-unloaded-icons", section: "Advanced", title: "Fade icons of unloaded pages", .onlyColorLoadedTabIcons),
     highRefreshRate,
@@ -427,7 +469,7 @@ public enum DewSettings {
 
   /// Settings with no control anywhere: Dew Agent's card (with no Show me where) and `dew settings` change them, never
   /// the Settings window or Lazy Search.
-  public static let noControlKeys: Set<String> = ["favorite-rows"]
+  public static let noControlKeys: Set<String> = ["favorite-rows", "local-agents-pi-model", "local-agents-dsh-model"]
 
   /// Settings › Advanced "Unload after" (`PageUnloadDelay`), under "Unload unused pages": how long a page you left stays
   /// loaded. This Mac's own, as the switch is (`syncs`). Its words are "3m" … "12h"; Settings' own titles ("3 minutes",

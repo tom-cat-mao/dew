@@ -13,6 +13,7 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
     var approvalIDs: [UUID: String] = [:]
     var emittedError = false
     var settled = false
+    var starting = true
 
     init(threadID: UUID, runID: UUID, agent: LocalAgentKind,
          onEvent: @escaping @MainActor (LocalAgentRuntimeEvent) -> Void) {
@@ -26,6 +27,7 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
   private unowned let service: LocalAgentService
   private weak var services: AppServices?
   private var activeRuns: [UUID: ActiveBridgeRun] = [:]
+  private var cancellations: [UUID: Task<Void, Never>] = [:]
   private var discoveredModels: [LocalAgentKind: [LocalAgentModelOption]] = [:]
 
   var ownsTranscriptPersistence: Bool { true }
@@ -52,6 +54,7 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
     let runID = UUID()
     let bridge = ActiveBridgeRun(threadID: request.threadID, runID: runID, agent: request.agent, onEvent: onEvent)
     activeRuns[request.threadID] = bridge
+    let priorCancellation = cancellations.removeValue(forKey: request.threadID)
 
     service.configureThread(
       request.threadID,
@@ -69,6 +72,9 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
 
     Task { @MainActor [weak self] in
       guard let self else { return }
+      if let priorCancellation { await priorCancellation.value }
+      guard let current = self.activeRuns[request.threadID], current.runID == runID, !current.settled else { return }
+      current.starting = false
       do {
         _ = try await self.service.send(
           threadID: request.threadID,
@@ -95,11 +101,10 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
   }
 
   func stopRun(threadID: UUID, runID: UUID) {
-    if let current = activeRuns[threadID], current.runID == runID {
-      current.settled = true
-      activeRuns.removeValue(forKey: threadID)
-    }
-    Task { @MainActor [weak self] in
+    guard let current = activeRuns[threadID], current.runID == runID else { return }
+    current.settled = true
+    activeRuns.removeValue(forKey: threadID)
+    cancellations[threadID] = Task { @MainActor [weak self] in
       await self?.service.cancel(threadID: threadID)
     }
   }
@@ -152,7 +157,7 @@ final class LocalAgentServiceRuntime: LocalAgentRuntime {
   }
 
   private func handleServiceEvent(_ event: LocalAgentEvent, threadID: UUID) {
-    guard let bridge = activeRuns[threadID], !bridge.settled else { return }
+    guard let bridge = activeRuns[threadID], !bridge.settled, !bridge.starting else { return }
     let runID = bridge.runID
 
     switch event {

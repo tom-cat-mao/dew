@@ -146,11 +146,17 @@ final class LocalAgentService {
     guard let library = library, let thread = library.agentThread(threadID), thread.kind == .local else { return }
     localThreadIDs.insert(threadID)
     if let active = runs[threadID] {
+      let previous = active.transcript.meta
       applyConfiguration(agent: agent, cwd: cwd, fileAccess: fileAccess, model: model,
                          modelSpecified: modelSpecified, thinking: thinking, thinkingSpecified: thinkingSpecified,
                          to: &active.transcript)
-      if agent != nil || cwd != nil || fileAccess != nil || modelSpecified || thinkingSpecified {
+      let current = active.transcript.meta
+      if previous.agent != current.agent || previous.model != current.model || previous.thinking != current.thinking ||
+          previous.cwd != current.cwd || previous.fileAccess != current.fileAccess {
         active.restartRequired = true
+        active.transcript.meta.session = nil
+        active.transcript.meta.sessionId = nil
+        active.run.session = nil
       }
       flush(active, immediate: false)
       return

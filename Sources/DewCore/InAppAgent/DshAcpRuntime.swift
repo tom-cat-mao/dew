@@ -397,9 +397,7 @@ public actor DshAcpRuntime: LocalAgentRuntime {
     let overlay = (try? DshAcpOverlay.install(in: overlayDirectory,
                                               dshDataDirectory: configuration.dshDataDirectory,
                                               permissionTier: configuration.permissionTier,
-                                              askBeforeTools: configuration.askBeforeTools,
-                                              model: configuration.model, thinking: configuration.thinking,
-                                              cwd: configuration.cwd))
+                                              askBeforeTools: configuration.askBeforeTools))
       ?? overlayDirectory.appendingPathComponent(DshAcpOverlay.fileName)
     let userWebPatch = dshHome.appendingPathComponent("profiles/web/cordis.patch.yml")
     var args = launch?.argumentsPrefix ?? []
@@ -411,8 +409,7 @@ public actor DshAcpRuntime: LocalAgentRuntime {
     var env = LocalAgentEnvironment.forRun(
       kind: .dsh, login: configuration.loginEnvironment, runID: configuration.runID,
       endpointURL: configuration.mcpEndpointURL, token: configuration.mcpToken,
-      permissionTier: configuration.permissionTier, askBeforeTools: configuration.askBeforeTools, dshHome: dshHome,
-      model: configuration.model, thinking: configuration.thinking)
+      permissionTier: configuration.permissionTier, askBeforeTools: configuration.askBeforeTools, dshHome: dshHome)
     // The shared process serves several runs: no run's bearer token belongs in its environment.
     env.removeValue(forKey: "DEW_MCP_URL")
     env.removeValue(forKey: "DEW_MCP_TOKEN")
@@ -431,8 +428,6 @@ public actor DshAcpRuntime: LocalAgentRuntime {
     let parts = [
       configuration.permissionTier.rawValue,
       configuration.askBeforeTools ? "ask" : "never",
-      configuration.model ?? "",
-      configuration.thinking ?? "",
       configuration.cwd.standardizedFileURL.path,
       configuration.dshDataDirectory?.standardizedFileURL.path ?? "",
       configuration.dshExecutableOverride ?? "",

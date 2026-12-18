@@ -258,7 +258,7 @@ public enum LocalAgentEnvironment {
   /// and appears only in the child's environment.
   public static func forRun(kind: InAppAgentKind, login: [String: String]?, runID: UUID, endpointURL: URL, token: String,
                             permissionTier: LocalAgentPermissionTier, askBeforeTools: Bool,
-                            dshHome: URL, model: String? = nil, thinking: String? = nil) -> [String: String] {
+                            dshHome: URL) -> [String: String] {
     var env = base(login: login)
     env.removeValue(forKey: "DEW_SESSION")
     env["DEW_RUN_ID"] = runID.uuidString
@@ -273,8 +273,6 @@ public enum LocalAgentEnvironment {
       env["DSH_HOME"] = dshHome.path
       env["DSH_PERMISSION_MODE"] = permissionTier.dshPermissionMode
       env["DSH_APPROVAL"] = askBeforeTools ? "ask" : "never"
-      if let model, !model.isEmpty { env["DSH_MODEL"] = model }
-      if let thinking, !thinking.isEmpty { env["DSH_THINKING"] = thinking }
       env["DSH_TELEMETRY_MODE"] = env["DSH_TELEMETRY_MODE"] ?? "DISABLED"
     }
     return env
@@ -410,22 +408,19 @@ public enum DshAcpOverlay {
     yaml(path)
   }
 
-  /// Pins the effective sandbox, approval, model/thinking and points dsh's own session logs, storage and attachments
-  /// at Dew's profile folder (`dshDataDirectory`) rather than the person's `~/.dsh`.
+  /// Pins the effective sandbox and approval, and points dsh's own session logs, storage and attachments at Dew's
+  /// profile folder (`dshDataDirectory`) rather than the person's `~/.dsh`. Model and thinking are set per ACP session.
   public static func source(dshDataDirectory: URL,
                             permissionTier: LocalAgentPermissionTier = .workspaceWrite,
-                            askBeforeTools: Bool = true,
-                            model: String? = nil,
-                            thinking: String? = nil,
-                            cwd: URL? = nil) -> String {
+                            askBeforeTools: Bool = true) -> String {
     let root = dshDataDirectory.standardizedFileURL.path
     let sessions = (root as NSString).appendingPathComponent("sessions")
     let storages = (root as NSString).appendingPathComponent("storages")
     let attachmentsHome = (root as NSString).appendingPathComponent("home")
     let approval = askBeforeTools ? "ask" : "never"
     let preset = permissionTier.dshPermissionMode
-    var source = """
-    # Written by Dew for each run. Pins the permission preset, approval, model and Dew's own session roots.
+    let source = """
+    # Written by Dew for each run. Pins the permission preset, approval and Dew's own session roots.
     - id: permission
       config:
         presets:
@@ -449,22 +444,12 @@ public enum DshAcpOverlay {
       config:
         dshHome: \(yamlPath(attachmentsHome))
     """
-    if model?.isEmpty == false || thinking?.isEmpty == false {
-      var lines = ["- id: model", "  config:"]
-      if let model, !model.isEmpty { lines.append("    default: \(yaml(model))") }
-      if let thinking, !thinking.isEmpty {
-        lines.append("    reasoningEffort: \(yaml(thinking))")
-        lines.append("    thinking: \(yaml(thinking))")
-      }
-      source += lines.joined(separator: "\n") + "\n"
-    }
     return source + "\n"
   }
 
   public static func install(in stateDirectory: URL, dshDataDirectory: URL? = nil,
                              permissionTier: LocalAgentPermissionTier = .workspaceWrite,
-                             askBeforeTools: Bool = true, model: String? = nil, thinking: String? = nil,
-                             cwd: URL? = nil, fileManager: FileManager = .default) throws -> URL {
+                             askBeforeTools: Bool = true, fileManager: FileManager = .default) throws -> URL {
     let root = (dshDataDirectory ?? stateDirectory.appendingPathComponent("dsh-data", isDirectory: true)).standardizedFileURL
     try fileManager.createDirectory(at: stateDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     for directory in [root, root.appendingPathComponent("sessions"), root.appendingPathComponent("storages"),
@@ -473,8 +458,7 @@ public enum DshAcpOverlay {
       try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
     }
     let url = stateDirectory.appendingPathComponent(fileName)
-    let text = source(dshDataDirectory: root, permissionTier: permissionTier, askBeforeTools: askBeforeTools,
-                      model: model, thinking: thinking, cwd: cwd)
+    let text = source(dshDataDirectory: root, permissionTier: permissionTier, askBeforeTools: askBeforeTools)
     try Data(text.utf8).write(to: url, options: .atomic)
     try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     return url

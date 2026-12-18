@@ -73,6 +73,7 @@ public final class PreviewCommandContext: CommandContext {
   public var showsSignInPrompts: Bool { signInPromptsAvailable }
   /// Nightly updates' store: none (a copy without a beta feed) unless a test gives one.
   public var nightlyUpdatesDefaults: UserDefaults?
+  public var localAgentDefaults: UserDefaults?
   public var activePageRunsWithoutDew = false
   public var activePageIsChromium = true
   public var developerActions: [DeveloperAction] = []

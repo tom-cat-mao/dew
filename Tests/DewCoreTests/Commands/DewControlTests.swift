@@ -102,6 +102,34 @@ final class DewControlTests: XCTestCase {
     XCTAssertEqual(Set(keys).count, keys.count)
   }
 
+  func testLocalAgentSettingsUseThisMacsStore() throws {
+    let (env, context) = environment()
+    let suite = "local-agent-settings-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    context.localAgentDefaults = defaults
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    XCTAssertEqual(try DewSettings.set("local-agents", to: "off", env: env), "false")
+    XCTAssertEqual(try DewSettings.set("local-agents-default", to: "dsh", env: env), "dsh")
+    XCTAssertEqual(try DewSettings.set("local-agents-thinking", to: "high", env: env), "high")
+    XCTAssertEqual(try DewSettings.set("local-agents-folder", to: "/tmp/project", env: env), "/tmp/project")
+    XCTAssertEqual(try DewSettings.set("local-agents-file-access", to: "read-only", env: env), "read-only")
+    XCTAssertEqual(try DewSettings.set("local-agents-ask-tools", to: "off", env: env), "false")
+    XCTAssertEqual(try DewSettings.set("local-agents-pi-config", to: "off", env: env), "false")
+    XCTAssertEqual(try DewSettings.set("local-agents-dsh-model", to: "provider/model", env: env), "provider/model")
+
+    let preferences = LocalAgentPreferences(defaults: defaults)
+    XCTAssertFalse(preferences.isEnabled)
+    XCTAssertEqual(preferences.defaultAgent, .dsh)
+    XCTAssertEqual(preferences.thinking, "high")
+    XCTAssertEqual(preferences.workingFolderPath, "/tmp/project")
+    XCTAssertEqual(preferences.fileAccess, .readOnly)
+    XCTAssertFalse(preferences.askBeforeTools)
+    XCTAssertEqual(preferences.piConfigMode, .clean)
+    XCTAssertEqual(preferences.model(for: .dsh), "provider/model")
+    XCTAssertThrowsError(try DewSettings.set("local-agents-default", to: "other", env: env))
+  }
+
   func testSwitchesGoThroughTheContext() throws {
     let (env, context) = environment()
     XCTAssertEqual(try DewSettings.set("third-party-cookies", to: "on", env: env), "true")

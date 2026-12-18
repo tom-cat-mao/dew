@@ -1022,6 +1022,8 @@ extension AppState: CommandContext {
     set { preferences.memoryProfile = newValue }
   }
 
+  var localAgentDefaults: UserDefaults? { .standard }
+
   var newPagePosition: NewPagePosition {
     get { preferences.newPagePosition }
     set { preferences.newPagePosition = newValue }

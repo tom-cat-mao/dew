@@ -287,7 +287,7 @@ final class LocalAgentStore {
     transcripts[threadID] = current
 
     services?.library.updateAgentThread(threadID) { thread in
-      thread.state = .working
+      if !runtime.ownsTranscriptPersistence { thread.state = .working }
       thread.lastActivityAt = now
       thread.lastMessageAt = now
       thread.readAt = now
@@ -313,7 +313,9 @@ final class LocalAgentStore {
       self?.handle(event: event, threadID: threadID, assistantItemID: assistantID)
     }
     activeRuns[threadID] = runID
-    services?.library.updateAgentThread(threadID) { $0.runID = runID }
+    if !runtime.ownsTranscriptPersistence {
+      services?.library.updateAgentThread(threadID) { $0.runID = runID }
+    }
     persistImmediately(threadID: threadID)
     notifyObservers(threadID: threadID)
   }
@@ -382,9 +384,11 @@ final class LocalAgentStore {
       _ = resolvedToolName
     }
 
-    services?.library.updateAgentThread(threadID) { thread in
-      thread.pendingRequest = nil
-      if activeRuns[threadID] != nil { thread.state = .working }
+    if !runtime.ownsTranscriptPersistence {
+      services?.library.updateAgentThread(threadID) { thread in
+        thread.pendingRequest = nil
+        if activeRuns[threadID] != nil { thread.state = .working }
+      }
     }
     runtime.resolveApproval(threadID: threadID, requestID: requestID, decision: decision)
     persistImmediately(threadID: threadID)
@@ -534,8 +538,10 @@ final class LocalAgentStore {
         segments.append(.approval(id: UUID(), request: req, decision: nil, expired: false))
       }
       services?.library.updateAgentThread(threadID) { thread in
-        thread.state = .needsYou
-        thread.pendingRequest = AgentThread.PendingRequest(id: req.id, runID: req.runID, title: req.title)
+        if !runtime.ownsTranscriptPersistence {
+          thread.state = .needsYou
+          thread.pendingRequest = AgentThread.PendingRequest(id: req.id, runID: req.runID, title: req.title)
+        }
         thread.lastActivityAt = services?.actions.clock() ?? Date()
       }
       persistImmediately(threadID: threadID)
@@ -550,9 +556,11 @@ final class LocalAgentStore {
         status = .failed
       }
       services?.library.updateAgentThread(threadID) { thread in
-        thread.state = .idle
-        thread.runID = nil
-        thread.pendingRequest = nil
+        if !runtime.ownsTranscriptPersistence {
+          thread.state = .idle
+          thread.runID = nil
+          thread.pendingRequest = nil
+        }
         thread.lastActivityAt = services?.actions.clock() ?? Date()
       }
       persistImmediately(threadID: threadID)
@@ -567,9 +575,11 @@ final class LocalAgentStore {
       }
       let now = services?.actions.clock() ?? Date()
       services?.library.updateAgentThread(threadID) { thread in
-        thread.state = .idle
-        thread.runID = nil
-        thread.pendingRequest = nil
+        if !runtime.ownsTranscriptPersistence {
+          thread.state = .idle
+          thread.runID = nil
+          thread.pendingRequest = nil
+        }
         thread.lastMessageAt = now
         thread.lastActivityAt = now
       }
@@ -601,9 +611,11 @@ final class LocalAgentStore {
     }
     let now = services?.actions.clock() ?? Date()
     services?.library.updateAgentThread(threadID) { thread in
-      thread.state = .idle
-      thread.runID = nil
-      thread.pendingRequest = nil
+      if !runtime.ownsTranscriptPersistence {
+        thread.state = .idle
+        thread.runID = nil
+        thread.pendingRequest = nil
+      }
       thread.lastActivityAt = now
     }
     persistImmediately(threadID: threadID)
